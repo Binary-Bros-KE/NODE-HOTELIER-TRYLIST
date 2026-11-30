@@ -12,7 +12,7 @@ import { recordStockMovement, InsufficientStockError } from "../../lib/stockLedg
 import { recordMenuLedger, menuLedgerLinesFromItems } from "../../lib/menuLedger.js";
 import { mergeDuplicateOrderLines } from "../../lib/orderLines.js";
 import { computeStockRequirements, addonStockInclude, addonStockSelect, serviceStockSelect, serviceVariantStockSelect, variantStockInclude, variantStockSelect, type OrderItemForStock } from "../../lib/stockRequirements.js";
-import { DispatchError, dispatchRequired, employeeName, orderDispatchInfo, supplyingStoreId, untrackedProductIds } from "../../lib/dispatch.js";
+import { DispatchError, dispatchRequired, employeeName, orderDispatchInfo, sellsWithoutStock, supplyingStoreId, untrackedProductIds } from "../../lib/dispatch.js";
 import { currentMemberDiscount } from "../../lib/membership.js";
 import { resolveServiceLines, serviceLineSchema } from "../../lib/serviceSale.js";
 import { autoRequestDispatch, dispatchSlipFor, refreshOpenRequest, repairWithdrawnDispatch } from "../../lib/dispatchAuto.js";
@@ -847,7 +847,7 @@ async function prepareOrderGroup(tid: string, location: FulfillmentLocation, lin
   const requirements = computeStockRequirements(resolvedLinesForStock(lines, menuItemsById, addonsById));
   const stockLocationId = requirements.size > 0 ? await resolveStockLocationId(tid, location?.id ?? null) : null;
   if (requirements.size > 0 && !stockLocationId) throw statusError("No location is configured to hold stock for this order", 400);
-  if (!instantServe && stockLocationId && !dispatchRequired(location)) {
+  if (!instantServe && stockLocationId && !dispatchRequired(location) && !sellsWithoutStock(location)) {
     await prisma.$transaction((tx) => assertStockAvailable(tx, tid, requirements, stockLocationId));
   }
   await assertPostableToStore(tid, location, requirements);
@@ -1064,7 +1064,7 @@ async function prepareAddToOrder(
       await assertPostableToStore(tid, order.location, addedRequirements);
     } else {
       const addedStockLocationId = addedRequirements.size > 0 ? await resolveStockLocationId(tid, order.locationId) : null;
-      if (addedStockLocationId) await prisma.$transaction((tx) => assertStockAvailable(tx, tid, addedRequirements, addedStockLocationId));
+      if (addedStockLocationId && !sellsWithoutStock(order.location)) await prisma.$transaction((tx) => assertStockAvailable(tx, tid, addedRequirements, addedStockLocationId));
     }
   }
 
@@ -2862,7 +2862,7 @@ posRouter.get("/menu-items", async (req, res) => {
   // availableQuantity is forced to null (untracked) after the query, not
   // computed from this deliberately-empty result.
   const locationAllowsOutOfStockOrders = effectiveLocationId
-    ? Boolean((await prisma.location.findFirst({ where: { id: effectiveLocationId, tenantId: tid }, select: { allowOutOfStockOrders: true } }))?.allowOutOfStockOrders)
+    ? sellsWithoutStock(await prisma.location.findFirst({ where: { id: effectiveLocationId, tenantId: tid }, select: { serveMode: true, requireStoreDispatch: true, allowOutOfStockOrders: true } }))
     : false;
   const routingLocations = await prisma.location.findMany({ where: { tenantId: tid, isActive: true, canSellMenu: true }, select: { id: true, name: true, serveMode: true, type: true, requireStoreDispatch: true, dispatchFromLocationId: true, allowOutOfStockOrders: true } });
   // An item routed elsewhere (a cocktail posted from the restaurant goes to the bar) is
@@ -2979,7 +2979,7 @@ posRouter.get("/menu-items", async (req, res) => {
       variants: variantsWithStock.map((v) => ({ ...v, availableQuantity: effectiveLocationId ? v.availableQuantity : null })),
       availableQuantity,
       availabilityUnitLabel: effectiveLocationId ? availabilityUnitLabel : null,
-      locationAllowsOutOfStockOrders: fulfillment ? fulfillment.allowOutOfStockOrders : locationAllowsOutOfStockOrders,
+      locationAllowsOutOfStockOrders: fulfillment ? sellsWithoutStock(fulfillment) : locationAllowsOutOfStockOrders,
       fulfillmentLocationId: fulfillmentLocation?.id ?? null,
       fulfillmentLocationName: fulfillmentLocation?.name ?? null,
       fulfillmentServeMode: fulfillmentLocation?.serveMode ?? null,

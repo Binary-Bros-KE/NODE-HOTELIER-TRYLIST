@@ -1,7 +1,7 @@
 import type { Prisma } from "@prisma/client";
 
 import { prisma } from "./prisma.js";
-import { DispatchError, dispatchRequired, orderDispatchInfo, untrackedProductIds } from "./dispatch.js";
+import { DispatchError, dispatchRequired, orderDispatchInfo, sellsWithoutStock, untrackedProductIds } from "./dispatch.js";
 import { recordStockMovement, InsufficientStockError } from "./stockLedger.js";
 import { computeStockRequirements, type OrderItemForStock } from "./stockRequirements.js";
 import { perSaleRequirements } from "./trackingMode.js";
@@ -26,14 +26,16 @@ export async function deductStockForOrder(
   req: { userId?: string },
 ) {
   // A store-dispatch kitchen holds no stock: the store consumed it when it dispatched.
-  const kitchen = await tx.location.findUnique({ where: { id: locationId }, select: { serveMode: true, requireStoreDispatch: true } });
+  const kitchen = await tx.location.findUnique({ where: { id: locationId }, select: { serveMode: true, requireStoreDispatch: true, allowOutOfStockOrders: true } });
   if (dispatchRequired(kitchen)) return;
+  // A Direct or Counter location allowed to sell out of stock goes below zero instead of refusing.
+  const allowNegative = sellsWithoutStock(kitchen);
   for (const [productId, requirement] of await perSaleRequirements(tx, tid, requirements)) {
     try {
       await recordStockMovement(tx, {
         tenantId: tid, productId, locationId, type: "SALE", quantity: -requirement.quantity,
         note: `Used for POS order #${orderNumber}`, sourceType: "POS_ORDER", sourceRefId: String(orderNumber),
-        performedBy: req.userId ?? null, label: requirement.name,
+        performedBy: req.userId ?? null, label: requirement.name, allowNegative,
       });
     } catch (error) {
       if (error instanceof InsufficientStockError) throw new Error(`Not enough ${requirement.name} at this location — transfer more stock in`);

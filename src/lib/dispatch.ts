@@ -24,6 +24,12 @@ export class DispatchError extends Error {
 export const dispatchRequired = (location: { serveMode: string; requireStoreDispatch: boolean } | null | undefined) =>
   Boolean(location && location.serveMode === "KITCHEN" && location.requireStoreDispatch);
 
+/** "Allow out of stock" on (Location.allowOutOfStockOrders): a store-dispatch kitchen posts and
+ * the store sends what it has; a Direct or Counter location sells anyway, its stock going below
+ * zero until more is brought in. A kitchen without store dispatch always needs the stock. */
+export const sellsWithoutStock = (location: { serveMode: string; requireStoreDispatch: boolean; allowOutOfStockOrders?: boolean } | null | undefined) =>
+  Boolean(location?.allowOutOfStockOrders && (dispatchRequired(location) || location.serveMode === "DIRECT" || location.serveMode === "COUNTER"));
+
 export type DispatchState = "NOT_REQUIRED" | "NOTHING_NEEDED" | "NEEDS_REQUEST" | "WAITING" | "DISPATCHED";
 
 type DispatchOrder = {
