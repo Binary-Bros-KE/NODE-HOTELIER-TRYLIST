@@ -2864,30 +2864,39 @@ posRouter.get("/menu-items", async (req, res) => {
   const locationAllowsOutOfStockOrders = effectiveLocationId
     ? Boolean((await prisma.location.findFirst({ where: { id: effectiveLocationId, tenantId: tid }, select: { allowOutOfStockOrders: true } }))?.allowOutOfStockOrders)
     : false;
-  const stockWhere = { locationId: availabilityLocationId ?? "__no_location__" };
+  const routingLocations = await prisma.location.findMany({ where: { tenantId: tid, isActive: true, canSellMenu: true }, select: { id: true, name: true, serveMode: true, type: true, requireStoreDispatch: true, dispatchFromLocationId: true, allowOutOfStockOrders: true } });
+  // An item routed elsewhere (a cocktail posted from the restaurant goes to the bar) is
+  // made there, so its stock - and whether that place may post out of stock - is the
+  // routed location's, never the screen's own.
+  const routedStockLocation = new Map<string, string>();
+  for (const loc of routingLocations) {
+    routedStockLocation.set(loc.id, dispatchRequired(loc) ? (await supplyingStoreId(tid, loc)) ?? loc.id : loc.id);
+  }
+  const stockLocationIds = [...new Set([availabilityLocationId, ...(effectiveLocationId ? routedStockLocation.values() : [])].filter((id): id is string => Boolean(id)))];
+  const stockWhere = { locationId: stockLocationIds.length ? { in: stockLocationIds } : "__no_location__" };
 
   const rows = await prisma.menuItem.findMany({
     where,
     include: {
       menuCategory: true,
-      product: { include: { packUnit: { select: { id: true, name: true } }, stocks: { where: stockWhere, select: { quantity: true } } } },
+      product: { include: { packUnit: { select: { id: true, name: true } }, stocks: { where: stockWhere, select: { quantity: true, locationId: true } } } },
       locations: { where: { isActive: true, canSellMenu: true }, select: { id: true, name: true, serveMode: true, type: true } },
-      recipe: { include: { ingredients: { include: { product: { include: { stocks: { where: stockWhere, select: { quantity: true } } } } } } } },
+      recipe: { include: { ingredients: { include: { product: { include: { stocks: { where: stockWhere, select: { quantity: true, locationId: true } } } } } } } },
       variants: {
         where: { isActive: true },
         orderBy: [{ sortOrder: "asc" }, { name: "asc" }],
         select: {
           id: true, name: true, price: true, sku: true,
           stockQtyPerUnit: true,
-          recipe: { select: { ingredients: { select: { quantity: true, product: { select: { id: true, stocks: { where: stockWhere, select: { quantity: true } } } } } } } },
-          ingredientOverrides: { select: { quantity: true, isRemoved: true, product: { select: { id: true, stocks: { where: stockWhere, select: { quantity: true } } } } } },
+          recipe: { select: { ingredients: { select: { quantity: true, product: { select: { id: true, stocks: { where: stockWhere, select: { quantity: true, locationId: true } } } } } } } },
+          ingredientOverrides: { select: { quantity: true, isRemoved: true, product: { select: { id: true, stocks: { where: stockWhere, select: { quantity: true, locationId: true } } } } } },
           stockProduct: {
             select: {
               id: true,
               name: true,
               unit: true,
               packUnit: { select: { id: true, name: true } },
-              stocks: { where: stockWhere, select: { quantity: true } },
+              stocks: { where: stockWhere, select: { quantity: true, locationId: true } },
               tags: true,
             },
           },
@@ -2896,7 +2905,6 @@ posRouter.get("/menu-items", async (req, res) => {
     },
     orderBy: [{ menuCategory: { sortOrder: "asc" } }, { sortOrder: "asc" }, { name: "asc" }],
   });
-  const routingLocations = await prisma.location.findMany({ where: { tenantId: tid, isActive: true, canSellMenu: true }, select: { id: true, name: true, serveMode: true, type: true } });
 
   /** How many of this item (or variant) can be sold right now — floor(stock
    * / qty-per-unit), or the minimum across a recipe's ingredients. null means
@@ -2907,10 +2915,16 @@ posRouter.get("/menu-items", async (req, res) => {
   }
 
   const items = rows.map(({ menuCategory, taxRate, taxMode, taxTreatment, product, recipe, variants, stockQtyPerUnit, ...item }) => {
+    // The same rule the order routing uses, so the card says where it will really go.
+    const route = fulfillmentTarget({ locations: item.locations, product, variants }, effectiveLocationId, routingLocations);
+    const fulfillmentLocation = route.target ?? (route.ambiguous ? item.locations[0] ?? null : null);
+    const fulfillment = fulfillmentLocation ? routingLocations.find((loc) => loc.id === fulfillmentLocation.id) ?? null : null;
+    const stockLocationId = fulfillmentLocation ? routedStockLocation.get(fulfillmentLocation.id) ?? fulfillmentLocation.id : availabilityLocationId;
+    const qtyAt = (stocks: { quantity: unknown; locationId: string }[]) => Number(stocks.find((row) => row.locationId === stockLocationId)?.quantity ?? 0);
     let availableQuantity: number | null = null;
     let availabilityUnitLabel: string | null = null;
     if (product) {
-      availableQuantity = availabilityFor(Number(product.stocks[0]?.quantity ?? 0), stockQtyPerUnit != null ? Number(stockQtyPerUnit) : null);
+      availableQuantity = availabilityFor(qtyAt(product.stocks), stockQtyPerUnit != null ? Number(stockQtyPerUnit) : null);
       // packLabel is the noun for one PACK ("Bottle") — what availableQuantity
       // actually counts once stockQtyPerUnit divides pack-unit stock (ml) back
       // down to whole packs. The raw pack UNIT name ("Millilitres") describes
@@ -2919,7 +2933,7 @@ posRouter.get("/menu-items", async (req, res) => {
       // product.unit) for a product with no packLabel at all.
       availabilityUnitLabel = product.packLabel ?? product.packUnit?.name ?? product.unit;
     } else if (recipe && recipe.ingredients.length > 0) {
-      const perIngredient = recipe.ingredients.map((ing) => availabilityFor(Number(ing.product.stocks[0]?.quantity ?? 0), Number(ing.quantity)));
+      const perIngredient = recipe.ingredients.map((ing) => availabilityFor(qtyAt(ing.product.stocks), Number(ing.quantity)));
       availableQuantity = perIngredient.every((n) => n !== null) ? Math.min(...(perIngredient as number[])) : null;
       availabilityUnitLabel = "servings";
     }
@@ -2927,10 +2941,10 @@ posRouter.get("/menu-items", async (req, res) => {
     const recipeAvailability = (v: (typeof variants)[number]): number | null => {
       if (!v.recipe) return null;
       const merged = new Map<string, { per: number; stock: number }>();
-      for (const ing of v.recipe.ingredients) merged.set(ing.product.id, { per: Number(ing.quantity), stock: Number(ing.product.stocks[0]?.quantity ?? 0) });
+      for (const ing of v.recipe.ingredients) merged.set(ing.product.id, { per: Number(ing.quantity), stock: qtyAt(ing.product.stocks) });
       for (const o of v.ingredientOverrides) {
         if (o.isRemoved) merged.delete(o.product.id);
-        else merged.set(o.product.id, { per: Number(o.quantity), stock: Number(o.product.stocks[0]?.quantity ?? 0) });
+        else merged.set(o.product.id, { per: Number(o.quantity), stock: qtyAt(o.product.stocks) });
       }
       const counts = [...merged.values()].filter((m) => m.per > 0).map((m) => Math.floor(m.stock / m.per));
       return counts.length ? Math.min(...counts) : null;
@@ -2946,7 +2960,7 @@ posRouter.get("/menu-items", async (req, res) => {
             packUnit: stockProduct.packUnit,
           }
         : null,
-      availableQuantity: stockProduct ? availabilityFor(Number(stockProduct.stocks[0]?.quantity ?? 0), variantPerUnit != null ? Number(variantPerUnit) : null) : recipeAvailability({ ...variant, recipe: variantRecipe, ingredientOverrides } as (typeof variants)[number]),
+      availableQuantity: stockProduct ? availabilityFor(qtyAt(stockProduct.stocks), variantPerUnit != null ? Number(variantPerUnit) : null) : recipeAvailability({ ...variant, recipe: variantRecipe, ingredientOverrides } as (typeof variants)[number]),
       availabilityUnitLabel: stockProduct ? variant.name : variantRecipe ? "servings" : null,
     }));
     // A base item with no stock link of its own but stock-tracked variants
@@ -2958,17 +2972,14 @@ posRouter.get("/menu-items", async (req, res) => {
       availableQuantity = bestVariant.availableQuantity;
       availabilityUnitLabel = bestVariant.availabilityUnitLabel;
     }
-    // The same rule the order routing uses, so the card says where it will really go.
-    const route = fulfillmentTarget({ locations: item.locations, product, variants }, effectiveLocationId, routingLocations);
-    const fulfillmentLocation = route.target ?? (route.ambiguous ? item.locations[0] ?? null : null);
-    if (!effectiveLocationId || fulfillmentLocation) availableQuantity = null;
+    if (!effectiveLocationId) availableQuantity = null;
     return {
       ...item,
       category: menuCategory,
-      variants: variantsWithStock.map((v) => ({ ...v, availableQuantity: effectiveLocationId && !fulfillmentLocation ? v.availableQuantity : null })),
+      variants: variantsWithStock.map((v) => ({ ...v, availableQuantity: effectiveLocationId ? v.availableQuantity : null })),
       availableQuantity,
-      availabilityUnitLabel: effectiveLocationId && !fulfillmentLocation ? availabilityUnitLabel : null,
-      locationAllowsOutOfStockOrders,
+      availabilityUnitLabel: effectiveLocationId ? availabilityUnitLabel : null,
+      locationAllowsOutOfStockOrders: fulfillment ? fulfillment.allowOutOfStockOrders : locationAllowsOutOfStockOrders,
       fulfillmentLocationId: fulfillmentLocation?.id ?? null,
       fulfillmentLocationName: fulfillmentLocation?.name ?? null,
       fulfillmentServeMode: fulfillmentLocation?.serveMode ?? null,
