@@ -669,6 +669,9 @@ posRouter.get("/orders", async (req, res) => {
     limit: z.coerce.number().int().min(1).max(500).optional(),
     // Completed but not fully paid (on credit / part-paid) - every one, however old.
     owing: z.enum(["true"]).optional(),
+    // Only orders still in play (open → served). The POS and dashboards poll this every few
+    // seconds - without it they pulled every order ever made just to keep the open ones.
+    active: z.enum(["true"]).optional(),
     // Also return the other still-open parts of every linked bill on the list, wherever they
     // are made: a waiter filtered to the bar then sees her whole bill (bar + restaurant) as
     // one card, the way an admin does - not just her part with a "pay once every location
@@ -681,7 +684,7 @@ posRouter.get("/orders", async (req, res) => {
   if ("error" in scope) { res.status(403).json({ error: scope.error }); return; }
   const [orders, tax] = await Promise.all([
     prisma.posOrder.findMany({
-      where: { ...scope.where, ...(query.data.status ? { status: query.data.status } : {}), ...(query.data.owing ? { status: "COMPLETED" as const, paymentStatus: { not: "PAID" as const } } : {}) },
+      where: { ...scope.where, ...(query.data.status ? { status: query.data.status } : query.data.active ? { status: { in: NON_FINAL_ORDER_STATUSES } } : {}), ...(query.data.owing ? { status: "COMPLETED" as const, paymentStatus: { not: "PAID" as const } } : {}) },
       include: orderInclude,
       orderBy: { createdAt: "desc" },
       ...(query.data.limit ? { take: query.data.limit } : {}),
