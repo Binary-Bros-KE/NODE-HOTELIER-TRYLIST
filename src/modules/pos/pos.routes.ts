@@ -684,7 +684,9 @@ posRouter.get("/orders", async (req, res) => {
   if ("error" in scope) { res.status(403).json({ error: scope.error }); return; }
   const [orders, tax] = await Promise.all([
     prisma.posOrder.findMany({
-      where: { ...scope.where, ...(query.data.status ? { status: query.data.status } : query.data.active ? { status: { in: NON_FINAL_ORDER_STATUSES } } : {}), ...(query.data.owing ? { status: "COMPLETED" as const, paymentStatus: { not: "PAID" as const } } : {}) },
+      // No status, no owing and no limit is how the POS / dashboard polls ask for the open
+      // orders (older app builds don't send active=true) - never the whole order history.
+      where: { ...scope.where, ...(query.data.status ? { status: query.data.status } : query.data.active || (!query.data.owing && !query.data.limit) ? { status: { in: NON_FINAL_ORDER_STATUSES } } : {}), ...(query.data.owing ? { status: "COMPLETED" as const, paymentStatus: { not: "PAID" as const } } : {}) },
       include: orderInclude,
       orderBy: { createdAt: "desc" },
       ...(query.data.limit ? { take: query.data.limit } : {}),
