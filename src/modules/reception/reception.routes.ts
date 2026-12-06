@@ -494,15 +494,26 @@ receptionRouter.get("/reservations", async (req, res) => {
     // Guest Stays reads in stay order: newest check-in date first (ties: newest booking first).
     // Other callers (room pickers, dashboard) keep the last-changed order.
     sort: z.enum(["checkIn"]).optional(),
+    // Morning guest report for a day: everyone who slept here the night before it (arrived
+    // before that day, leaving that day or later) - the guests at that morning's breakfast.
+    // Only stays that actually happened: checked in now, or checked out since.
+    breakfastOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   }).safeParse(req.query);
   if (!query.success) { res.status(400).json({ error: "Invalid query" }); return; }
-  const { status, search, stayFrom, sort } = query.data;
+  const { status, search, stayFrom, sort, breakfastOn } = query.data;
   const stayFromDay = stayFrom ? new Date(`${stayFrom}T00:00:00.000Z`) : null;
+  const breakfastDay = breakfastOn ? new Date(`${breakfastOn}T00:00:00.000Z`) : null;
   const reservations = await prisma.reservation.findMany({
     where: {
       tenantId: tenantId(req),
       status,
       ...(stayFromDay ? { checkIn: { gte: stayFromDay, lt: new Date(stayFromDay.getTime() + 86_400_000) } } : {}),
+      // checkOut stays the booked date when a guest leaves early, so a stay checked out before
+      // that morning began (Nairobi midnight) did not sleep here the night before.
+      ...(breakfastDay ? {
+        status: { in: ["CHECKED_IN", "CHECKED_OUT"] }, checkIn: { lt: breakfastDay }, checkOut: { gte: breakfastDay },
+        NOT: { activities: { some: { action: "CHECKED_OUT", occurredAt: { lt: new Date(breakfastDay.getTime() - 3 * 3_600_000) } } } },
+      } : {}),
       ...(search
         ? {
             OR: [
