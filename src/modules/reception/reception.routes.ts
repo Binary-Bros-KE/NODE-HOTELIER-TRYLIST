@@ -36,6 +36,9 @@ const optionalText = (max: number) => z.preprocess(blankToUndefined, z.string().
 const RESERVATION_SOURCES = ["WALK_IN", "PHONE", "WEBSITE", "BOOKING_ENGINE", "TRAVEL_AGENT", "OTA", "CORPORATE", "OTHER"] as const;
 const CANCELLATION_REASONS = ["CHANGED_MIND", "NO_SHOW", "FOUND_ALTERNATIVE", "DUPLICATE_BOOKING", "HOTEL_CANCELLED", "OTHER"] as const;
 const MEAL_PLANS = ["ROOM_ONLY", "BED_AND_BREAKFAST", "HALF_BOARD", "FULL_BOARD"] as const;
+// A stay sold under a rate takes that rate's meal plan (what the breakfast list reads),
+// never a guess from the rate's name. A rate with none set counts as room only.
+const rateMealPlan = (charge: { rateId: string | null; mealPlan: (typeof MEAL_PLANS)[number] | null }) => (charge.rateId ? { mealPlan: charge.mealPlan ?? "ROOM_ONLY" as const } : {});
 
 const CUSTOMER_TYPES = ["PERSONAL", "BUSINESS"] as const;
 // Personal fields apply to any guest; the business fields only matter when
@@ -557,7 +560,7 @@ receptionRouter.post("/reservations", async (req, res) => {
   const reservation = await prisma.$transaction(async (tx) => {
     const reservationNo = await nextReservationNo(tid);
     const created = await tx.reservation.create({
-      data: { tenantId: tid, reservationNo, status, createdBy: req.userId, locationId: actor.locationId, ...fields, rateId: charge.rateId, rateName: charge.rateName, ...terms },
+      data: { tenantId: tid, reservationNo, status, createdBy: req.userId, locationId: actor.locationId, ...fields, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), ...terms },
     });
     const folioNo = await nextFolioNo(tid);
     await tx.folio.create({ data: { tenantId: tid, folioNo, reservationId: created.id } });
@@ -654,7 +657,7 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
   const deskError = await deskSellsRoomsError(tid, actor.locationId);
   if (deskError) { res.status(409).json({ error: deskError }); return; }
   const reservation = await prisma.$transaction(async (tx) => {
-    await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", mealPlan, rateId: charge.rateId, rateName: charge.rateName, adults, children, updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), adults, children, updatedBy: req.userId } });
     await tx.room.update({ where: { id: current.roomId }, data: { status: "OCCUPIED" } });
     if (current.folio) {
       await tx.folioLineItem.create({
@@ -896,7 +899,7 @@ receptionRouter.patch("/reservations/:id/room-charge", async (req, res) => {
         createdBy: req.userId,
       },
     });
-    await tx.reservation.update({ where: { id: current.id }, data: { roomId: room.id, rateId: charge.rateId, rateName: charge.rateName, updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { roomId: room.id, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), updatedBy: req.userId } });
     if (room.id !== current.roomId) {
       await tx.room.update({ where: { id: current.roomId }, data: { status: "VACANT" } });
       await tx.room.update({ where: { id: room.id }, data: { status: "OCCUPIED" } });
@@ -986,7 +989,7 @@ receptionRouter.patch("/reservations/:id/change-room", async (req, res) => {
         data: { tenantId: tid, folioId: current.folio!.id, source: "ROOM", label: `Room change adjustment (${oldRoomNumber} to ${newRoomNumber})`, amount: priceDifference, quantity: 1, taxRate: newCharge.taxRate, taxMode: newCharge.taxMode, taxTreatment: newCharge.taxTreatment, createdBy: req.userId },
       });
     }
-    await tx.reservation.update({ where: { id: current.id }, data: { roomId: newRoom.id, rateId: newCharge.rateId, rateName: newCharge.rateName, updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { roomId: newRoom.id, rateId: newCharge.rateId, rateName: newCharge.rateName, ...rateMealPlan(newCharge), updatedBy: req.userId } });
     await freeRoom(tx, tid, current.roomId, `${current.customer.firstName} ${current.customer.lastName}`, `moved to room ${newRoomNumber}`, current.id, { id: actor.performedBy ?? "", name: actor.name });
     await tx.room.update({ where: { id: newRoom.id }, data: { status: "OCCUPIED" } });
     await syncRoomAdjustment(tx, tid, current.id, req.userId);
@@ -1436,7 +1439,7 @@ async function bookGroupRooms(
     const created = await tx.reservation.create({
       data: {
         tenantId: tid, reservationNo: args.numbers[index].reservationNo, groupId: group.id, customerId, roomId: room.id, source: args.source,
-        checkIn, checkOut, adults: row.adults, children: row.children, mealPlan: row.mealPlan, rateId: charge.rateId, rateName: charge.rateName, notes: row.notes,
+        checkIn, checkOut, adults: row.adults, children: row.children, mealPlan: row.mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), notes: row.notes,
         status: args.status, createdBy: userId, locationId: actor.locationId, ...terms,
       },
     });

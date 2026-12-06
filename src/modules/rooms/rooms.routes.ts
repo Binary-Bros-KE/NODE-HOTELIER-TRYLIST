@@ -23,7 +23,9 @@ const nullableEnum = <T extends readonly [string, ...string[]]>(values: T) => z.
 // A room type is sold either at one price (baseRate + priceUnitId) or by
 // rate variants, each with its own name, price and unit of measure. With
 // variants the single price is meaningless and is stored as 0.
-const rateSchema = z.object({ name: z.string().trim().min(1).max(60), price: z.coerce.number().nonnegative(), unitId: z.string().trim().min(1) });
+// mealPlan: what the rate includes - drives the breakfast list. Optional so an older app
+// build saving a room type leaves the rate's existing meal plan alone.
+const rateSchema = z.object({ name: z.string().trim().min(1).max(60), price: z.coerce.number().nonnegative(), unitId: z.string().trim().min(1), mealPlan: z.enum(["ROOM_ONLY", "BED_AND_BREAKFAST", "HALF_BOARD", "FULL_BOARD"]).optional() });
 const ratesSchema = z
   .array(rateSchema)
   .max(30)
@@ -119,7 +121,7 @@ const roomTypeFields = {
   updatedBy: true,
   createdByEmployee: { select: { id: true, firstName: true, lastName: true } },
   updatedByEmployee: { select: { id: true, firstName: true, lastName: true } },
-  rates: { select: { id: true, name: true, price: true, unitId: true, unit: { select: { id: true, name: true, systemKey: true, measurementKind: true } } }, orderBy: { name: "asc" as const } },
+  rates: { select: { id: true, name: true, price: true, mealPlan: true, unitId: true, unit: { select: { id: true, name: true, systemKey: true, measurementKind: true } } }, orderBy: { name: "asc" as const } },
 } satisfies Prisma.RoomTypeSelect;
 
 // Any unit works for room pricing now, built-in or a tenant's own — the only
@@ -146,7 +148,7 @@ roomsRouter.post("/types", async (req, res, next) => {
     await assertUnits(tid, [priceUnitId, ...(rates ?? []).map((r) => r.unitId)]);
     const type = await prisma.$transaction(async (tx) => {
       const created = await tx.roomType.create({ data: { tenantId: tid, createdBy: req.userId, ...data, baseRate: hasRates ? 0 : baseRate ?? 0, priceUnitId: hasRates ? null : priceUnitId ?? null } });
-      if (rates?.length) await tx.roomRate.createMany({ data: rates.map((r) => ({ tenantId: tid, roomTypeId: created.id, name: r.name, price: r.price, unitId: r.unitId, createdBy: req.userId })) });
+      if (rates?.length) await tx.roomRate.createMany({ data: rates.map((r) => ({ tenantId: tid, roomTypeId: created.id, name: r.name, price: r.price, unitId: r.unitId, mealPlan: r.mealPlan ?? null, createdBy: req.userId })) });
       return tx.roomType.findUniqueOrThrow({ where: { id: created.id }, select: roomTypeFields });
     });
     res.status(201).json({ type });
@@ -162,7 +164,7 @@ roomsRouter.patch("/types/:id", async (req, res, next) => {
   if (!parsed.success) { res.status(400).json({ error: "Invalid room type", details: parsed.error.flatten() }); return; }
   const tid = tenantId(req);
   const { rates, baseRate, priceUnitId, ...data } = parsed.data;
-  const existing = await prisma.roomType.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { _count: { select: { rates: true } }, rates: { select: { name: true, price: true } } } });
+  const existing = await prisma.roomType.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { _count: { select: { rates: true } }, rates: { select: { name: true, price: true, mealPlan: true } } } });
   if (!existing) { res.status(404).json({ error: "Room type not found" }); return; }
   try {
     const willHaveRates = rates !== undefined ? rates.length > 0 : existing._count.rates > 0;
@@ -184,18 +186,20 @@ roomsRouter.patch("/types/:id", async (req, res, next) => {
         for (const r of rates) {
           await tx.roomRate.upsert({
             where: { roomTypeId_name: { roomTypeId: existing.id, name: r.name } },
-            create: { tenantId: tid, roomTypeId: existing.id, name: r.name, price: r.price, unitId: r.unitId, createdBy: req.userId },
-            update: { price: r.price, unitId: r.unitId, updatedBy: req.userId },
+            create: { tenantId: tid, roomTypeId: existing.id, name: r.name, price: r.price, unitId: r.unitId, mealPlan: r.mealPlan ?? null, createdBy: req.userId },
+            update: { price: r.price, unitId: r.unitId, ...(r.mealPlan ? { mealPlan: r.mealPlan } : {}), updatedBy: req.userId },
           });
         }
       }
       return tx.roomType.findUniqueOrThrow({ where: { id: existing.id }, select: roomTypeFields });
     });
     // Room prices are what a guest pays: show every rate before and after.
-    const rateList = (list: { name: string; price: unknown }[]) => list.map((r) => `${r.name} ${Number(r.price).toLocaleString("en-KE")}`).sort().join(", ");
+    // A rate sent without a meal plan kept its old one (see the upsert above).
+    const savedRates = rates?.map((r) => ({ ...r, mealPlan: r.mealPlan ?? existing.rates.find((e) => e.name === r.name)?.mealPlan ?? null }));
+    const rateList = (list: { name: string; price: unknown; mealPlan?: string | null }[]) => list.map((r) => `${r.name} ${Number(r.price).toLocaleString("en-KE")}${r.mealPlan ? ` (${r.mealPlan.toLowerCase().replaceAll("_", " ")})` : ""}`).sort().join(", ");
     const changes = [
       ...changedFields(existing as unknown as Record<string, unknown>, { ...data, ...(baseRate !== undefined ? { baseRate } : {}) } as Record<string, unknown>, fieldLabels([...Object.keys(data), "baseRate"])),
-      ...(rates !== undefined && rateList(existing.rates) !== rateList(rates) ? [{ field: "rates", label: "Rates", from: rateList(existing.rates) || "none", to: rateList(rates) || "none" }] : []),
+      ...(savedRates && rateList(existing.rates) !== rateList(savedRates) ? [{ field: "rates", label: "Rates", from: rateList(existing.rates) || "none", to: rateList(savedRates) || "none" }] : []),
     ];
     if (changes.length) await logActivityAfter(req, { area: "SETTINGS", action: "room_type.edit", target: { type: "RoomType", id: existing.id, label: existing.name }, changes, summary: `Changed room type ${existing.name} (${changes.map((c) => c.label.toLowerCase()).join(", ")})` });
     res.json({ type });

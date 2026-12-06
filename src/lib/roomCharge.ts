@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { MealPlan, Prisma, PrismaClient } from "@prisma/client";
 
 type Client = PrismaClient | Prisma.TransactionClient;
 type TaxMode = "INCLUSIVE" | "EXCLUSIVE";
@@ -42,6 +42,9 @@ export type RoomCharge = {
   label: string;
   rateId: string | null;
   rateName: string | null;
+  /** What the rate includes (breakfast etc.), copied onto the stay so the
+   * breakfast list never depends on how the rate happens to be named. */
+  mealPlan: MealPlan | null;
   unitName: string | null;
   /** Resolved (room type override ?? fallback ?? null) at charge time — a
    * later tax settings change never re-taxes a line already on a folio. */
@@ -99,11 +102,11 @@ export async function resolveRoomCharge(
   const quantityFor = (kind: string | null | undefined) =>
     selection.quantityOverride != null ? Math.max(0.01, selection.quantityOverride) : unitQuantity(kind, checkIn, checkOut, selection.headcount);
   if (type.rates.length === 0) {
-    return { amount: Number(room.nightlyRate), quantity: quantityFor(type.priceUnit?.measurementKind), label: base, rateId: null, rateName: null, unitName: type.priceUnit?.name ?? null, ...tax };
+    return { amount: Number(room.nightlyRate), quantity: quantityFor(type.priceUnit?.measurementKind), label: base, rateId: null, rateName: null, mealPlan: null, unitName: type.priceUnit?.name ?? null, ...tax };
   }
   const rate =
     (selection.rateId ? type.rates.find((r) => r.id === selection.rateId) : undefined) ??
     (!selection.rateId && selection.mealPlan ? type.rates.find((r) => r.mealPlan === selection.mealPlan) : undefined);
   if (!rate) throw Object.assign(new Error(`Room ${room.number} (${type.name}) is sold by rate — choose one`), { status: 400 });
-  return { amount: Number(rate.price), quantity: quantityFor(rate.unit?.measurementKind), label: `${base} · ${rate.name}`, rateId: rate.id, rateName: rate.name, unitName: rate.unit?.name ?? null, ...tax };
+  return { amount: Number(rate.price), quantity: quantityFor(rate.unit?.measurementKind), label: `${base} · ${rate.name}`, rateId: rate.id, rateName: rate.name, mealPlan: rate.mealPlan, unitName: rate.unit?.name ?? null, ...tax };
 }
