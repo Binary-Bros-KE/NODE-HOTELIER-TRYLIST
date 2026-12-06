@@ -7,6 +7,7 @@ import { nairobiParts } from "../../lib/shifts.js";
 import { requirePermission } from "../../middleware/tenantContext.js";
 import { assertPaymentReferenceUnused, normalizePaymentReference } from "../../lib/paymentReferences.js";
 import { logActivityAfter } from "../../lib/activity.js";
+import { isSuperAdminUser } from "../pos/pos.routes.js";
 
 const kes = (n: unknown) => `KSh ${Number(n).toLocaleString("en-KE", { maximumFractionDigits: 2 })}`;
 type LoggedSalary = { id: string; payslipNo: string | null; payPeriod: Date; netPay: unknown; employee: { firstName: string; lastName: string | null } };
@@ -184,7 +185,11 @@ async function createSalaryPayment(tx: Prisma.TransactionClient, tid: string, sa
   if (Number(salary.netPay) <= 0) throw Object.assign(new Error("Net pay must be above zero before completing salary"), { status: 400 });
   const existing = await tx.transaction.findFirst({ where: { tenantId: tid, source: "SALARY_PAYMENT", sourceRefId: salaryId }, select: { id: true, status: true } });
   if (existing) {
-    if (existing.status !== "COMPLETE") await tx.transaction.update({ where: { id: existing.id }, data: { status: "COMPLETE", amount: salary.netPay } });
+    // A reopened payslip completed again: the same payment comes back with the corrected amount and reference.
+    if (existing.status !== "COMPLETE") {
+      const reference = salary.reference ? await assertPaymentReferenceUnused(tx, tid, salary.reference, { excludeTransactionId: existing.id }) : null;
+      await tx.transaction.update({ where: { id: existing.id }, data: { status: "COMPLETE", amount: salary.netPay, reference } });
+    }
     return;
   }
   const reference = salary.reference ? await assertPaymentReferenceUnused(tx, tid, salary.reference) : undefined;
@@ -622,6 +627,41 @@ employeeSalariesRouter.post("/:id/void", async (req, res, next) => {
       return tx.employeeSalary.findUniqueOrThrow({ where: { id: existing.id }, include: salaryInclude });
     });
     await logActivityAfter(req, { area: "PAYROLL", action: "salary.void", target: salaryTarget(salary), reason: data.data.reason, summary: `Voided ${salaryLine(salary)}` });
+    res.json({ salary });
+  } catch (error) {
+    if (sendSalaryError(res, error)) return;
+    next(error);
+  }
+});
+
+/** Super Admin: a paid payslip back to draft so it can be corrected, with a reason. Its payment is
+ * cancelled (no longer counted as paid out) until the payslip is completed again. Deductions it
+ * carried into next month come off that month's draft - completing again carries them afresh -
+ * but if that month is already paid, it has to be reopened first. */
+employeeSalariesRouter.post("/:id/reopen", async (req, res, next) => {
+  const data = voidSchema.safeParse(req.body);
+  if (!data.success) { res.status(400).json({ error: "Say why this payslip is being reopened" }); return; }
+  const tid = tenantId(req);
+  if (!(await isSuperAdminUser(tid, req.userId))) { res.status(403).json({ error: "Only a Super Admin can reopen a paid payslip" }); return; }
+  try {
+    const salary = await prisma.$transaction(async (tx) => {
+      const existing = await tx.employeeSalary.findFirst({ where: { id: req.params.id, tenantId: tid }, select: { id: true, status: true, carriedOverAmount: true } });
+      if (!existing) throw Object.assign(new Error("Salary record not found"), { status: 404 });
+      if (existing.status !== "COMPLETE") throw Object.assign(new Error("Only a paid payslip can be reopened"), { status: 409 });
+      if (Number(existing.carriedOverAmount) > 0) {
+        const carry = await tx.employeeSalaryItem.findFirst({ where: { carriedFromSalaryId: existing.id }, select: { id: true, salary: { select: { id: true, status: true } } } });
+        if (carry && carry.salary.status !== "DRAFT") throw Object.assign(new Error("Reopen next month's payslip first - it already carries deductions from this one"), { status: 409 });
+        if (carry) {
+          await tx.employeeSalaryItem.delete({ where: { id: carry.id } });
+          await recalculateSalary(tx, carry.salary.id);
+        }
+      }
+      await tx.employeeSalary.update({ where: { id: existing.id }, data: { status: "DRAFT", paidAt: null, carriedOverAmount: toMoney(0) } });
+      await recalculateSalary(tx, existing.id);
+      await tx.transaction.updateMany({ where: { tenantId: tid, source: "SALARY_PAYMENT", sourceRefId: existing.id, status: "COMPLETE" }, data: { status: "VOIDED" } });
+      return tx.employeeSalary.findUniqueOrThrow({ where: { id: existing.id }, include: salaryInclude });
+    });
+    await logActivityAfter(req, { area: "PAYROLL", action: "salary.reopen", target: salaryTarget(salary), reason: data.data.reason, summary: `Reopened the paid ${salaryLine(salary)} for correction - its payment is cancelled until it is completed again` });
     res.json({ salary });
   } catch (error) {
     if (sendSalaryError(res, error)) return;
