@@ -1750,10 +1750,12 @@ function summarizeStock(rows: StockRow[]) {
 
 reportsRouter.get("/inventory-overview", async (req, res, next) => {
   try {
-    const query = z.object({ asOfDate: isoDate.optional(), locationId: z.string().trim().optional(), tag: z.string().trim().optional() }).safeParse(req.query);
+    // from: start of the printed period (opening stock); the period ends at asOfDate (or now).
+    const query = z.object({ asOfDate: isoDate.optional(), from: isoDate.optional(), locationId: z.string().trim().optional(), tag: z.string().trim().optional() }).safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "Invalid filters", details: query.error.flatten() }); return; }
     const tid = tenantId(req);
-    const { asOfDate, locationId, tag } = query.data;
+    const { asOfDate, from, locationId, tag } = query.data;
+    if (from && from > (asOfDate ?? localIsoToday())) { res.status(400).json({ error: "The period must start on or before its end date" }); return; }
     // A section (Bar, Store, Housekeeping...) shows only the products tagged for it.
     const tagged = tag ? { tags: { has: tag as never } } : {};
     const mode: "live" | "asOf" = asOfDate && asOfDate !== localIsoToday() ? "asOf" : "live";
@@ -1784,6 +1786,23 @@ reportsRouter.get("/inventory-overview", async (req, res, next) => {
       }
     }
 
+    // The period: opening = closing minus everything that moved inside it, so the four
+    // figures always agree with the live balances. Added = stock that really came in
+    // (purchases, transfers in, opening stock, borrowed in, upward counts) - a return
+    // never counts, it only puts back stock that was already here. Sold = what left
+    // for customer orders (direct sales and dispatches for orders), net of voided ones.
+    const periodStart = dayBounds(from ?? asOfDate ?? localIsoToday(), from ?? asOfDate ?? localIsoToday()).start;
+    const periodEnd = mode === "asOf" ? dayBounds(asOfDate, asOfDate).end : new Date();
+    const periodRows = await prisma.$queryRawUnsafe<{ productId: string; locationId: string; net: number | null; added: number | null; sold: number | null }[]>(
+      `select "productId", "locationId", sum(quantity)::float8 as net,
+        sum(quantity) filter (where quantity > 0 and type in ('PURCHASE', 'TRANSFER_IN', 'OPENING_STOCK', 'BORROWED_IN', 'ADJUSTMENT'))::float8 as added,
+        (-sum(quantity) filter (where type = 'SALE' or (type = 'ISSUE' and "sourceType" = 'STOCK_DISPATCH') or (type = 'RETURN' and "sourceType" in ('POS_ORDER', 'POS_ORDER_REVERT', 'DISPATCH_REVERT'))))::float8 as sold
+       from "InventoryMovement" where "tenantId" = $1 and "occurredAt" >= $2 and "occurredAt" <= $3 ${locationId ? `and "locationId" = $4` : ""}
+       group by 1, 2`,
+      tid, periodStart, periodEnd, ...(locationId ? [locationId] : []),
+    );
+    const period = new Map(periodRows.map((r) => [`${r.productId}::${r.locationId}`, { net: r.net ?? 0, added: r.added ?? 0, sold: r.sold ?? 0 }]));
+
     // Every active product, not just ones with a stock row anywhere — the
     // per-location breakdown lists all of them so "we don't carry this here"
     // is visible as an explicit zero row, not a silent gap in the table. An
@@ -1793,7 +1812,7 @@ reportsRouter.get("/inventory-overview", async (req, res, next) => {
     const trackedProductIds = new Set([...balances.keys()].map((k) => k.split("::")[0]));
     const allProducts = await prisma.product.findMany({
       where: { tenantId: tid, ...tagged, OR: [{ isActive: true }, { id: { in: [...trackedProductIds] } }] },
-      select: { id: true, name: true, sku: true, unit: true, unitCost: true, packSize: true, packLabel: true, packUnit: { select: { id: true, name: true } }, reorderLevel: true, isActive: true, tags: true, category: { select: { name: true } } },
+      select: { id: true, name: true, sku: true, unit: true, unitCost: true, sellingPrice: true, packSize: true, packLabel: true, packUnit: { select: { id: true, name: true } }, reorderLevel: true, isActive: true, tags: true, category: { select: { name: true } } },
     });
     const productById = new Map(allProducts.map((p) => [p.id, p]));
 
@@ -1819,7 +1838,21 @@ reportsRouter.get("/inventory-overview", async (req, res, next) => {
       }));
       rows.sort((a, b) => a.name.localeCompare(b.name));
       const summary = summarizeStock(rows);
-      return { locationId: loc.id, name: loc.name, type: loc.type, ...summary, products: rows.map(({ reorderLevel, ...r }) => ({ ...r, value: round2(stockValue(r.quantity, r.unitCost, r.packSize) ?? 0), low: r.quantity > 0 && r.quantity <= reorderLevel, out: r.quantity === 0 })) };
+      return {
+        locationId: loc.id, name: loc.name, type: loc.type, ...summary,
+        products: rows.map(({ reorderLevel, ...r }) => {
+          const moved = period.get(`${r.productId}::${loc.id}`) ?? { net: 0, added: 0, sold: 0 };
+          const sellingPrice = productById.get(r.productId)?.sellingPrice;
+          return {
+            ...r,
+            value: round2(stockValue(r.quantity, r.unitCost, r.packSize) ?? 0),
+            sellingPrice: sellingPrice != null ? Number(sellingPrice) : null,
+            sellingValue: sellingPrice != null ? round2(stockValue(r.quantity, Number(sellingPrice), r.packSize) ?? 0) : null,
+            opening: round3(r.quantity - moved.net), added: round3(moved.added), sold: round3(moved.sold),
+            low: r.quantity > 0 && r.quantity <= reorderLevel, out: r.quantity === 0,
+          };
+        }),
+      };
     });
 
     // Overall: one row per product, quantity summed across every location.
@@ -1845,7 +1878,7 @@ reportsRouter.get("/inventory-overview", async (req, res, next) => {
       };
     });
 
-    res.json({ mode, asOfDate: asOfDate ?? localIsoToday(), overall: summarizeStock(overallRows), locations: perLocation });
+    res.json({ mode, asOfDate: asOfDate ?? localIsoToday(), from: from ?? asOfDate ?? localIsoToday(), overall: summarizeStock(overallRows), locations: perLocation });
   } catch (error) {
     next(error);
   }
