@@ -305,8 +305,36 @@ employeesRouter.patch("/:id", async (req, res, next) => {
   }
 });
 
+/** Anything that shows the account was used. Deleting an employee deletes their shifts,
+ * attendance and logins with them and orphans their orders (Omega, 6 Dec 2026), so only an
+ * account that was never used can be deleted - anyone else is terminated instead. */
+async function employeeHistory(tid: string, id: string) {
+  const [orders, payments, shifts, attendance, transactions, salaries, stays, activity] = await Promise.all([
+    prisma.posOrder.count({ where: { tenantId: tid, createdBy: id } }),
+    prisma.payment.count({ where: { tenantId: tid, receivedBy: id } }),
+    prisma.shiftSession.count({ where: { tenantId: tid, employeeId: id } }),
+    prisma.attendanceRecord.count({ where: { employeeId: id } }),
+    prisma.transaction.count({ where: { tenantId: tid, employeeId: id } }),
+    prisma.employeeSalary.count({ where: { tenantId: tid, employeeId: id } }),
+    prisma.reservation.count({ where: { tenantId: tid, createdBy: id } }),
+    // Signing in, or any logged action, counts as using the account.
+    prisma.activityLog.count({ where: { tenantId: tid, actorId: id } }),
+  ]);
+  const parts = [
+    [orders, "order"], [payments, "payment"], [shifts, "shift"], [attendance, "attendance record"], [transactions, "transaction"], [salaries, "payslip"], [stays, "booking"],
+  ].filter(([n]) => Number(n) > 0).map(([n, label]) => `${n} ${label}${n === 1 ? "" : "s"}`);
+  return { used: parts.length > 0 || activity > 0, parts };
+}
+
 employeesRouter.delete("/:id", async (req, res) => {
   const gone = await prisma.employee.findFirst({ where: { id: req.params.id, tenantId: tenantId(req) }, select: { id: true, firstName: true, lastName: true } });
+  if (gone) {
+    const history = await employeeHistory(tenantId(req), gone.id);
+    if (history.used) {
+      res.status(409).json({ error: `${gone.firstName} ${gone.lastName ?? ""} has used the system${history.parts.length ? ` (${history.parts.join(", ")})` : ""}, so the account can't be deleted - their records would be lost. Change their status to Terminated instead.`.replace(/ +/g, " ") });
+      return;
+    }
+  }
   const deleted = await prisma.employee.deleteMany({ where: { id: req.params.id, tenantId: tenantId(req) } });
   if (!deleted.count || !gone) { res.status(404).json({ error: "Employee not found" }); return; }
   await logActivityAfter(req, { area: "PEOPLE", action: "employee.delete", target: staffTarget(gone), summary: `Deleted employee ${gone.firstName} ${gone.lastName}` });
