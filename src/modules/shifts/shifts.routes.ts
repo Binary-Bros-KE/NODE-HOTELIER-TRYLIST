@@ -252,12 +252,12 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
   const creditOrders = sales.filter((o) => o.saleType !== "COMPLIMENTARY" && o.total - o.paid > 0.01);
   const folioCreditSales = folioCredits.reduce((s, entry) => s + Number(entry.amount), 0);
   const creditSales = creditOrders.reduce((s, o) => s + (o.total - o.paid), 0) + folioCreditSales;
-  // Credit and complimentary sales never post a Transaction (nothing was
-  // collected), so they'd otherwise be invisible here — appended as their
-  // own rows only when non-zero, same as any other unused payment method.
+  // Credit sales never post a Transaction (nothing was collected yet), so
+  // they'd otherwise be invisible here — appended as their own row when
+  // non-zero, so the rows add up to Sales. Complimentary is not a sale or a
+  // payment: the summary shows it apart, from complimentaryTotal/Count.
   const byPaymentMethodRows = [...byPaymentMethod.values()];
   if (creditSales > 0.01) byPaymentMethodRows.push({ paymentMethodId: null, name: "Credit", total: creditSales, count: creditOrders.length });
-  if (complimentaryTotal > 0.01) byPaymentMethodRows.push({ paymentMethodId: null, name: "Complimentary", total: complimentaryTotal, count: complimentarySales.length });
 
   // ---- What this employee actually did, broken into the sections every
   // shift summary shows (only the ones that apply) regardless of which
@@ -320,11 +320,14 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
   // order they were rung up on. Priced at what was charged per line (before
   // the order-level tax/discount split), which is what a person checking
   // their shift would recognise.
-  type ItemRow = { name: string; quantity: number; total: number };
+  // A complimentary order's items are listed apart, at KSh 0 with their menu value
+  // alongside, so the table adds up to what was actually sold.
+  type ItemRow = { name: string; quantity: number; total: number; complimentaryValue: number };
   const itemMap = { food: new Map<string, ItemRow>(), products: new Map<string, ItemRow>(), services: new Map<string, ItemRow>() };
-  const addItem = (bucket: Map<string, ItemRow>, key: string, name: string, quantity: number, total: number) => {
-    const row = bucket.get(key) ?? { name, quantity: 0, total: 0 };
-    row.quantity += quantity; row.total += total;
+  const addItem = (bucket: Map<string, ItemRow>, key: string, name: string, quantity: number, total: number, complimentary = false) => {
+    const row = bucket.get(key) ?? { name, quantity: 0, total: 0, complimentaryValue: 0 };
+    row.quantity += quantity;
+    if (complimentary) row.complimentaryValue += total; else row.total += total;
     bucket.set(key, row);
   };
   for (const o of orders) {
@@ -333,16 +336,19 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
       const base = item.product?.name ?? item.service?.name ?? item.menuItem?.name ?? 'Item';
       const variant = item.variant?.name ?? item.serviceVariant?.name ?? null;
       const name = variant ? `${base} (${variant})` : base;
-      const key = `${item.product?.id ?? item.service?.id ?? item.menuItem?.id ?? name}|${variant ?? ""}`;
+      const comp = o.saleType === "COMPLIMENTARY";
+      const key = `${item.product?.id ?? item.service?.id ?? item.menuItem?.id ?? name}|${variant ?? ""}${comp ? "|comp" : ""}`;
       const addonsTotal = item.addons.reduce((s, a) => s + a.quantity * Number(a.unitPrice), 0);
-      addItem(bucket, key, name, item.quantity, round2(item.quantity * Number(item.unitPrice) + addonsTotal));
+      addItem(bucket, key, comp ? `${name} - complimentary` : name, item.quantity, round2(item.quantity * Number(item.unitPrice) + addonsTotal), comp);
     }
   }
   for (const line of folioLineSales) {
     if (line.source !== 'SERVICE') continue;
     addItem(itemMap.services, `folio|${line.label}`, line.label, Number(folioLines.find((f) => f.id === line.id)?.quantity ?? 1), line.total);
   }
-  const itemsOf = (bucket: Map<string, ItemRow>) => [...bucket.values()].map((r) => ({ name: r.name, quantity: round2(r.quantity), total: round2(r.total) })).sort((a, b) => b.total - a.total);
+  const itemsOf = (bucket: Map<string, ItemRow>) => [...bucket.values()]
+    .map((r) => ({ name: r.name, quantity: round2(r.quantity), total: round2(r.total), ...(r.complimentaryValue > 0 ? { complimentaryValue: round2(r.complimentaryValue) } : {}) }))
+    .sort((a, b) => b.total - a.total || (b.complimentaryValue ?? 0) - (a.complimentaryValue ?? 0));
   const categorizedItems = { food: itemsOf(itemMap.food), products: itemsOf(itemMap.products), services: itemsOf(itemMap.services) };
 
   const categorized = { rooms: roomStays, food: [] as CategoryRow[], products: [] as CategoryRow[], services: [] as CategoryRow[], memberships: [] as CategoryRow[] };

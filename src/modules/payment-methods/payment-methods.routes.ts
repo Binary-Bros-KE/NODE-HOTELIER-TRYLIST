@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../../lib/prisma.js";
 import { partialNoDefaults } from "../../lib/zod.js";
+import { isSuperAdminUser } from "../pos/pos.routes.js";
 
 // Tenant-configurable ways a customer can pay — used wherever a payment is
 // actually taken (Reception folio deposits/checkout, POS bill settlement).
@@ -21,12 +22,25 @@ const createSchema = z.object({
   sortOrder: z.coerce.number().int().default(0),
 });
 // code is a stable join key once created — never editable after the fact.
-const updateSchema = partialNoDefaults(createSchema).omit({ code: true });
+const updateSchema = partialNoDefaults(createSchema).omit({ code: true }).extend({ isActive: z.boolean().optional() });
 
 const tenantId = (req: { tenantId?: string }) => {
   if (!req.tenantId) throw new Error("Tenant context is required");
   return req.tenantId;
 };
+
+// Giving something away or taking money off is not a way of paying. A "Complimentary" method
+// counted gifts and discounts as money collected (Omega, Oct-Dec 2026), so such names are refused:
+// complimentary sales, room discounts and complimentary rooms have their own options.
+const NOT_A_PAYMENT = /compl[ie]m|comp|foc|free|on the house|discount|write.?off|waive/i;
+const notAPaymentError = "Complimentary or discounted sales are not a payment method. Use the Complimentary sale option on the order, or a discount / complimentary room on the stay.";
+
+/** Adding, changing or removing a payment method is a Super Admin job; everyone else only uses them. */
+async function requireSuperAdmin(req: { tenantId?: string; userId?: string }, res: { status: (code: number) => { json: (body: unknown) => void } }) {
+  if (await isSuperAdminUser(tenantId(req), req.userId)) return true;
+  res.status(403).json({ error: "Only a Super Admin can add, change or remove payment methods" });
+  return false;
+}
 
 const publicFields = {
   id: true,
@@ -55,6 +69,8 @@ paymentMethodsRouter.get("/", async (req, res) => {
 paymentMethodsRouter.post("/", async (req, res, next) => {
   const data = createSchema.safeParse(req.body);
   if (!data.success) { res.status(400).json({ error: "Invalid payment method", details: data.error.flatten() }); return; }
+  if (!(await requireSuperAdmin(req, res))) return;
+  if (NOT_A_PAYMENT.test(data.data.name) || NOT_A_PAYMENT.test(data.data.code.replace(/_/g, " "))) { res.status(400).json({ error: notAPaymentError }); return; }
   try {
     const method = await prisma.paymentMethod.create({ data: { tenantId: tenantId(req), ...data.data }, select: publicFields });
     await logActivityAfter(req, { area: "SETTINGS", action: "payment_method.create", target: { type: "PaymentMethod", id: method.id, label: method.name }, summary: `Added payment method ${method.name}` });
@@ -68,9 +84,15 @@ paymentMethodsRouter.post("/", async (req, res, next) => {
 paymentMethodsRouter.patch("/:id", async (req, res, next) => {
   const data = updateSchema.safeParse(req.body);
   if (!data.success) { res.status(400).json({ error: "Invalid payment method", details: data.error.flatten() }); return; }
+  if (!(await requireSuperAdmin(req, res))) return;
   const tid = tenantId(req);
   try {
     const before = await prisma.paymentMethod.findFirst({ where: { id: req.params.id, tenantId: tid } });
+    // Renaming to one, or switching an old one back on, is refused the same as creating one.
+    if (before && (data.data.name !== undefined || data.data.isActive === true) && (data.data.isActive ?? before.isActive) && NOT_A_PAYMENT.test(data.data.name ?? before.name)) {
+      res.status(400).json({ error: notAPaymentError });
+      return;
+    }
     const updated = await prisma.paymentMethod.updateMany({ where: { id: req.params.id, tenantId: tid }, data: data.data });
     if (!updated.count || !before) { res.status(404).json({ error: "Payment method not found" }); return; }
     const method = await prisma.paymentMethod.findUniqueOrThrow({ where: { id: req.params.id }, select: publicFields });
@@ -84,6 +106,7 @@ paymentMethodsRouter.patch("/:id", async (req, res, next) => {
 });
 
 paymentMethodsRouter.delete("/:id", async (req, res) => {
+  if (!(await requireSuperAdmin(req, res))) return;
   const tid = tenantId(req);
   const existing = await prisma.paymentMethod.findFirst({ where: { id: req.params.id, tenantId: tid }, select: publicFields });
   if (!existing) { res.status(404).json({ error: "Payment method not found" }); return; }

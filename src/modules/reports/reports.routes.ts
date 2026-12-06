@@ -661,7 +661,8 @@ reportsRouter.get("/sales", async (req, res, next) => {
     let discountsGiven = 0;
     let menuOrdersCompleted = 0;
     const taxBuckets = new Map<string, { key: string; label: string; treatment: string; rate: number; mode: string; net: number; tax: number; gross: number }>();
-    const topItemsMap = new Map<string, { kind: "MENU" | "PRODUCT" | "SERVICE" | "OTHER"; name: string; variant: string | null; qty: number; revenue: number }>();
+    // Items on a complimentary order are their own rows at no revenue, with their menu value alongside.
+    const topItemsMap = new Map<string, { kind: "MENU" | "PRODUCT" | "SERVICE" | "OTHER"; name: string; variant: string | null; qty: number; revenue: number; complimentaryValue?: number }>();
     const byLocationMap = new Map<string, { name: string; count: number; revenue: number; cogs: number; details?: string[] }>();
     const byCustomerMap = new Map<string, { name: string; count: number; revenue: number }>();
     let complimentaryValue = 0;
@@ -690,11 +691,13 @@ reportsRouter.get("/sales", async (req, res, next) => {
         // so the report can list what was sold exactly rather than one mixed list.
         const kind = item.menuItem ? "MENU" as const : item.product ? "PRODUCT" as const : item.service ? "SERVICE" as const : "OTHER" as const;
         const variantName = item.variant?.name ?? null;
-        const key = `${kind}:${item.menuItem?.id ?? item.product?.id ?? item.service?.id ?? "unknown"}:${variantName ?? ""}`;
+        const comp = order.saleType === "COMPLIMENTARY";
+        const key = `${kind}:${item.menuItem?.id ?? item.product?.id ?? item.service?.id ?? "unknown"}:${variantName ?? ""}${comp ? ":comp" : ""}`;
         const name = item.menuItem?.name ?? item.product?.name ?? item.service?.name ?? "Unknown";
-        const bucket = topItemsMap.get(key) ?? { kind, name, variant: variantName, qty: 0, revenue: 0 };
+        const bucket = topItemsMap.get(key) ?? { kind, name: comp ? `${name} - complimentary` : name, variant: variantName, qty: 0, revenue: 0, ...(comp ? { complimentaryValue: 0 } : {}) };
         bucket.qty += item.quantity;
-        bucket.revenue += Number(item.unitPrice) * item.quantity;
+        if (comp) bucket.complimentaryValue = (bucket.complimentaryValue ?? 0) + Number(item.unitPrice) * item.quantity;
+        else bucket.revenue += Number(item.unitPrice) * item.quantity;
         topItemsMap.set(key, bucket);
       }
       cogsTotal += orderCogs;
@@ -824,7 +827,9 @@ reportsRouter.get("/sales", async (req, res, next) => {
     invoiceDiscounts = round2(invoiceDiscounts);
     taxCollected = round2(taxCollected);
 
-    const soldItems = [...topItemsMap.values()].sort((a, b) => b.revenue - a.revenue).map((i) => ({ ...i, revenue: round2(i.revenue) }));
+    const soldItems = [...topItemsMap.values()]
+      .sort((a, b) => b.revenue - a.revenue || (b.complimentaryValue ?? 0) - (a.complimentaryValue ?? 0))
+      .map((i) => ({ ...i, revenue: round2(i.revenue), ...(i.complimentaryValue != null ? { complimentaryValue: round2(i.complimentaryValue) } : {}) }));
     const soldByKind = (["MENU", "PRODUCT", "SERVICE"] as const).map((kind) => {
       const rows = soldItems.filter((i) => i.kind === kind);
       return { kind, lines: rows.length, qty: rows.reduce((sum, i) => sum + i.qty, 0), revenue: round2(rows.reduce((sum, i) => sum + i.revenue, 0)) };
