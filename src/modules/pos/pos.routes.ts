@@ -135,7 +135,7 @@ async function resolveMenuLines(tid: string, lines: OrderLineInput[], taxDefault
   const menuItemIds = [...new Set(lines.map((line) => line.menuItemId))];
   const addonIds = [...new Set(lines.flatMap((line) => line.addons.map((a) => a.addonId)))];
   const [menuItems, addons] = await Promise.all([
-    prisma.menuItem.findMany({ where: { id: { in: menuItemIds }, tenantId: tid, isAvailable: true }, include: menuLineInclude }),
+    prisma.menuItem.findMany({ where: { id: { in: menuItemIds }, tenantId: tid, isActive: true, isAvailable: true }, include: menuLineInclude }),
     addonIds.length
       ? prisma.addon.findMany({
           where: { id: { in: addonIds }, tenantId: tid, isActive: true, scope: "MENU" },
@@ -2857,6 +2857,8 @@ posRouter.get("/menu-items", async (req, res) => {
 
   const where: Prisma.MenuItemWhereInput = {
     tenantId: tid,
+    // Switched off (off the menu) or not available right now: either way, not on the POS.
+    isActive: true,
     isAvailable: true,
     ...(locationCount > 0 && !includeRemote ? { OR: [{ locations: { none: {} } }, ...(effectiveLocationId ? [{ locations: { some: { id: effectiveLocationId } } }] : [])] } : {}),
   };
