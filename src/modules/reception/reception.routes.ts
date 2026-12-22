@@ -249,6 +249,35 @@ async function syncRoomAdjustment(tx: Prisma.TransactionClient, tid: string, res
   if (reservation?.folio) await syncStayInvoicesForFolio(tx, reservation.folio.id);
 }
 
+type RoomTerms = Pick<Prisma.ReservationGetPayload<{}>, "roomSaleType" | "discountType" | "discountValue" | "discountBasis">;
+
+/** What the room's terms take off its room total: all of it when complimentary, else the discount. */
+function roomTermsOff(terms: RoomTerms, roomTotal: number, units: number) {
+  if (roomTotal <= 0) return 0;
+  if (terms.roomSaleType === "COMPLIMENTARY") return roomTotal;
+  const value = Number(terms.discountValue);
+  if (!terms.discountType || !(value > 0)) return 0;
+  const perUnit = terms.discountType === "AMOUNT" && terms.discountBasis === "PER_UNIT";
+  return terms.discountType === "PERCENT" ? round2(roomTotal * Math.min(value, 100) / 100) : Math.min(round2(perUnit ? value * units : value), roomTotal);
+}
+
+/** Before check-in the folio carries no room charge yet, so what's still owed is the stay as
+ * booked: its room charge (rate x nights, or the unit it's sold by), less its discount or
+ * complimentary terms, plus anything already on the folio, less what's been paid. Caps a
+ * deposit taken ahead of arrival. */
+async function expectedStayBalance(
+  db: Prisma.TransactionClient | typeof prisma,
+  reservation: RoomTerms & { room: Parameters<typeof resolveRoomCharge>[1]; rateId: string | null; mealPlan: string | null; adults: number; children: number; checkIn: Date; checkOut: Date },
+  folio: { lineItems: FolioLineForTax[]; payments: { amount: unknown }[] },
+  tax: TaxFallback | undefined,
+) {
+  const charge = await resolveRoomCharge(db, reservation.room, { rateId: reservation.rateId, mealPlan: reservation.rateId ? undefined : reservation.mealPlan, headcount: reservation.adults + reservation.children }, reservation.checkIn, reservation.checkOut, tax);
+  const roomTax = { taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment };
+  const off = roomTermsOff(reservation, round2(charge.amount * charge.quantity), charge.quantity);
+  const lines: FolioLineForTax[] = [...folio.lineItems, { amount: charge.amount, quantity: charge.quantity, ...roomTax }, ...(off > 0 ? [{ amount: -off, quantity: 1, ...roomTax }] : [])];
+  return folioTotals({ lineItems: lines, payments: folio.payments }, tax).balance;
+}
+
 async function applyRoomAdjustment(tx: Prisma.TransactionClient, tid: string, reservationId: string, by: string | undefined) {
   const reservation = await tx.reservation.findUniqueOrThrow({ where: { id: reservationId }, include: { room: true, folio: { include: { lineItems: true } } } });
   if (!reservation.folio) return;
@@ -265,13 +294,13 @@ async function applyRoomAdjustment(tx: Prisma.TransactionClient, tid: string, re
   let ref = "ROOM_DISCOUNT";
   if (roomTotal > 0) {
     if (reservation.roomSaleType === "COMPLIMENTARY") {
-      off = roomTotal;
+      off = roomTermsOff(reservation, roomTotal, units);
       ref = "ROOM_COMPLIMENTARY";
       label = `Complimentary room ${reservation.room.number}${reservation.complimentaryReason ? ` — ${reservation.complimentaryReason}` : ""}`;
     } else if (reservation.discountType && Number(reservation.discountValue) > 0) {
       const value = Number(reservation.discountValue);
       const perUnit = reservation.discountType === "AMOUNT" && reservation.discountBasis === "PER_UNIT";
-      off = reservation.discountType === "PERCENT" ? round2(roomTotal * Math.min(value, 100) / 100) : Math.min(round2(perUnit ? value * units : value), roomTotal);
+      off = roomTermsOff(reservation, roomTotal, units);
       const amountText = `KSh ${value.toLocaleString("en-KE")}${perUnit ? " per unit" : ""}`;
       label = `Room discount — ${reservation.discountType === "PERCENT" ? `${value}%` : amountText}${reservation.discountReason ? ` (${reservation.discountReason})` : ""}`;
     }
@@ -567,21 +596,28 @@ receptionRouter.post("/reservations", async (req, res) => {
   const deskError = await deskSellsRoomsError(tid, actor.locationId);
   if (deskError) { res.status(409).json({ error: deskError }); return; }
 
-  const charge = await resolveRoomCharge(prisma, room, { rateId: fields.rateId, headcount: fields.adults + fields.children, quantityOverride }, fields.checkIn, fields.checkOut, await taxDefaults(tid));
+  const tax = await taxDefaults(tid);
+  const charge = await resolveRoomCharge(prisma, room, { rateId: fields.rateId, headcount: fields.adults + fields.children, quantityOverride }, fields.checkIn, fields.checkOut, tax);
+  // A deposit taken with the booking (optional): checked up front, then saved with the booking - both or neither.
+  const depositParsed = req.body?.deposit == null ? null : paymentSchema.safeParse(req.body.deposit);
+  if (depositParsed && !depositParsed.success) { invalid(res, "deposit", depositParsed.error.flatten()); return; }
+  const deposit = depositParsed?.success
+    ? { input: depositParsed.data, reference: (await resolvePaymentMethod(tid, depositParsed.data.paymentMethodId, depositParsed.data.reference)).reference, transactionNo: await nextTransactionNo(tid) }
+    : null;
   const reservation = await prisma.$transaction(async (tx) => {
     const reservationNo = await nextReservationNo(tid);
     const created = await tx.reservation.create({
       data: { tenantId: tid, reservationNo, status, createdBy: req.userId, locationId: actor.locationId, ...fields, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), ...terms },
     });
     const folioNo = await nextFolioNo(tid);
-    await tx.folio.create({ data: { tenantId: tid, folioNo, reservationId: created.id } });
+    const folio = await tx.folio.create({ data: { tenantId: tid, folioNo, reservationId: created.id } });
     await logActivity(tx, tid, created.id, "CREATED", "Reservation created", actor);
     if (status === "CHECKED_IN") {
       await tx.room.update({ where: { id: room.id }, data: { status: "OCCUPIED" } });
       await tx.folioLineItem.create({
         data: {
           tenantId: tid,
-          folioId: (await tx.folio.findUniqueOrThrow({ where: { reservationId: created.id }, select: { id: true } })).id,
+          folioId: folio.id,
           source: "ROOM",
           label: charge.label,
           amount: charge.amount,
@@ -595,6 +631,7 @@ receptionRouter.post("/reservations", async (req, res) => {
       await syncRoomAdjustment(tx, tid, created.id, req.userId);
       await logActivity(tx, tid, created.id, "CHECKED_IN", "Checked in", actor);
     }
+    if (deposit) await writeStayDeposit(tx, tid, { ...created, room }, folio.id, deposit.input, { reference: deposit.reference, transactionNo: deposit.transactionNo, tax, actor, userId: req.userId });
     return tx.reservation.findUniqueOrThrow({ where: { id: created.id }, include: reservationInclude });
   });
   res.status(201).json({ reservation });
@@ -1190,7 +1227,7 @@ type FolioPaymentInput = z.infer<typeof folioPaymentSchema>;
 /** A payment taken during a stay (before checkout). Shared by the folio's Record
  * payment and by Receipts clearing a bill charged to the room. */
 async function recordStayPayment(tid: string, reservationId: string, input: FolioPaymentInput, req: { userId?: string; header?: (name: string) => string | undefined }) {
-  const reservation = await prisma.reservation.findFirst({ where: { id: reservationId, tenantId: tid }, include: { folio: { include: { lineItems: true, payments: true } } } });
+  const reservation = await prisma.reservation.findFirst({ where: { id: reservationId, tenantId: tid }, include: { room: true, folio: { include: { lineItems: true, payments: true } } } });
   if (!reservation || !reservation.folio) throw Object.assign(new Error("Reservation not found"), { status: 404 });
   if (!["PENDING", "CONFIRMED", "CHECKED_IN"].includes(reservation.status)) throw Object.assign(new Error("Payments can only be recorded before checkout or cancellation"), { status: 409 });
   const resolvedPayment = await resolvePaymentMethod(tid, input.paymentMethodId, input.reference);
@@ -1198,39 +1235,58 @@ async function recordStayPayment(tid: string, reservationId: string, input: Foli
   const transactionNo = await nextTransactionNo(tid);
   const actor = await resolveActor(tid, req);
   const folioId = reservation.folio.id;
-  return prisma.$transaction(async (tx) => {
-    const liveFolio = await tx.folio.findUnique({ where: { id: folioId }, include: { lineItems: true, payments: true } });
-    if (!liveFolio) throw Object.assign(new Error("This reservation has no folio on record"), { status: 500 });
-    const balance = folioTotals(liveFolio, tax).balance;
-    if (input.amount > balance + 0.01) throw Object.assign(new Error(`Amount exceeds the balance due of ${round2(balance).toFixed(2)}`), { status: 400 });
-    const target = await paymentTarget(tx, folioId, input.appliesTo, input.amount, tax);
-    const created = await tx.folioPayment.create({
-      data: { tenantId: tid, folioId, kind: "DEPOSIT", paymentMethodId: input.paymentMethodId, amount: input.amount, reference: resolvedPayment.reference, createdBy: req.userId, ...target },
-      include: { paymentMethod: { select: { id: true, name: true, requiresReference: true } } },
-    });
-    await syncStayInvoicesForFolio(tx, created.folioId);
-    await syncRoomBilledOrderPayments(tx, created.folioId);
-    // A bill this payment covers is marked paid on the POS right away, not only at checkout.
-    await reconcileRoomBilledPosPayments(tx, tid, folioId, tax, req.userId);
-    await tx.transaction.create({
-      data: {
-        tenantId: tid,
-        transactionNo,
-        direction: "IN",
-        source: "FOLIO_DEPOSIT",
-        locationId: await folioLocationId(tx, created.folioId),
-        amount: input.amount,
-        paymentMethodId: input.paymentMethodId,
-        reference: resolvedPayment.reference,
-        customerId: reservation.customerId,
-        employeeId: req.userId,
-        description: `Deposit — ${reservation.reservationNo}`,
-        sourceRefId: created.id,
-      },
-    });
-    await logActivity(tx, tid, reservation.id, "DEPOSIT_RECORDED", `Deposit recorded — ${input.amount}`, actor);
-    return created;
+  return prisma.$transaction((tx) => writeStayDeposit(tx, tid, reservation, folioId, input, { reference: resolvedPayment.reference, transactionNo, tax, actor, userId: req.userId }));
+}
+
+/** Writes one deposit inside the caller's transaction: checks it against what's owed (the
+ * folio once checked in, the stay as booked before that), then the payment, its money-in
+ * transaction and the stay's history. Shared by Record deposit and a deposit taken with
+ * the booking. */
+async function writeStayDeposit(
+  tx: Prisma.TransactionClient,
+  tid: string,
+  reservation: Parameters<typeof expectedStayBalance>[1] & { id: string; status: string; reservationNo: string; customerId: string },
+  folioId: string,
+  input: FolioPaymentInput,
+  ctx: { reference: string | null | undefined; transactionNo: string; tax: TaxFallback | undefined; actor: ActorContext; userId: string | undefined },
+) {
+  const { tax, userId } = ctx;
+  const liveFolio = await tx.folio.findUnique({ where: { id: folioId }, include: { lineItems: true, payments: true } });
+  if (!liveFolio) throw Object.assign(new Error("This reservation has no folio on record"), { status: 500 });
+  const beforeArrival = reservation.status !== "CHECKED_IN";
+  const balance = beforeArrival ? await expectedStayBalance(tx, reservation, liveFolio, tax) : folioTotals(liveFolio, tax).balance;
+  if (balance <= 0.01) throw Object.assign(new Error(beforeArrival ? "Nothing is owed on this booking, so there's nothing to take a deposit for" : "Nothing is owed on this stay"), { status: 400 });
+  if (input.amount > balance + 0.01) {
+    throw Object.assign(new Error(beforeArrival ? `Amount exceeds the ${round2(balance).toFixed(2)} this stay is expected to cost` : `Amount exceeds the balance due of ${round2(balance).toFixed(2)}`), { status: 400 });
+  }
+  // Before check-in there are no charges to point a payment at: it covers the stay as a whole.
+  const target = beforeArrival ? { appliesToLineId: null, appliesToRoom: false } : await paymentTarget(tx, folioId, input.appliesTo, input.amount, tax);
+  const created = await tx.folioPayment.create({
+    data: { tenantId: tid, folioId, kind: "DEPOSIT", paymentMethodId: input.paymentMethodId, amount: input.amount, reference: ctx.reference, createdBy: userId, ...target },
+    include: { paymentMethod: { select: { id: true, name: true, requiresReference: true } } },
   });
+  await syncStayInvoicesForFolio(tx, created.folioId);
+  await syncRoomBilledOrderPayments(tx, created.folioId);
+  // A bill this payment covers is marked paid on the POS right away, not only at checkout.
+  await reconcileRoomBilledPosPayments(tx, tid, folioId, tax, userId);
+  await tx.transaction.create({
+    data: {
+      tenantId: tid,
+      transactionNo: ctx.transactionNo,
+      direction: "IN",
+      source: "FOLIO_DEPOSIT",
+      locationId: await folioLocationId(tx, created.folioId),
+      amount: input.amount,
+      paymentMethodId: input.paymentMethodId,
+      reference: ctx.reference,
+      customerId: reservation.customerId,
+      employeeId: userId,
+      description: `Deposit — ${reservation.reservationNo}`,
+      sourceRefId: created.id,
+    },
+  });
+  await logActivity(tx, tid, reservation.id, "DEPOSIT_RECORDED", `Deposit recorded — ${input.amount}`, ctx.actor);
+  return created;
 }
 
 receptionRouter.post("/reservations/:id/folio/deposits", async (req, res) => {
