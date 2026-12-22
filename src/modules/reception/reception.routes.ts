@@ -327,6 +327,19 @@ async function withCreditOutstanding<T extends { folio: { id: string; creditAmou
   return reservations.map((r) => (r.folio ? { ...r, folio: { ...r.folio, creditOutstanding: outstanding.get(r.folio.id) ?? 0 } } : r));
 }
 
+/** A booking not checked in yet carries no room charge, so its folio balance reads 0. The lists
+ * show what the guest will still have to pay instead: the stay as booked, less any deposit
+ * (expectedBalance; null once checked in, or when it can't be priced). */
+async function withExpectedBalance<T extends Parameters<typeof expectedStayBalance>[1] & { status: string; folio: { lineItems: FolioLineForTax[]; payments: { amount: unknown }[] } | null }>(tid: string, reservations: T[]) {
+  if (!reservations.some((r) => r.status === "PENDING" || r.status === "CONFIRMED")) return reservations.map((r) => ({ ...r, expectedBalance: null as number | null }));
+  const tax = await taxDefaults(tid);
+  return Promise.all(reservations.map(async (r) => {
+    if ((r.status !== "PENDING" && r.status !== "CONFIRMED") || !r.folio) return { ...r, expectedBalance: null as number | null };
+    const expectedBalance = await expectedStayBalance(prisma, r, r.folio, tax).catch(() => null);
+    return { ...r, expectedBalance };
+  }));
+}
+
 receptionRouter.get("/customers", async (req, res) => res.json({ customers: await prisma.customer.findMany({ where: { tenantId: tenantId(req) }, orderBy: [{ lastName: "asc" }, { firstName: "asc" }] }) }));
 receptionRouter.post("/customers", async (req, res) => { const data = customerSchema.safeParse(req.body); if (!data.success) { invalid(res, "customer", data.error.flatten()); return; } const tid = tenantId(req); await assertCustomerRules(prisma, tid, data.data, { checkPhone: true, checkIdNumber: true }); const customerNo = await nextCustomerNo(tid); const actor = await resolveActor(tid, req); res.status(201).json({ customer: await prisma.customer.create({ data: { tenantId: tid, customerNo, createdBy: actor.performedBy, locationId: actor.locationId, ...data.data } }) }); });
 receptionRouter.patch("/customers/:id", async (req, res) => { const data = partialNoDefaults(customerSchema).safeParse(req.body); if (!data.success) { invalid(res, "customer", data.error.flatten()); return; } const current = await prisma.customer.findFirst({ where: { id: req.params.id, tenantId: tenantId(req) }, select: { idNumber: true, phone: true } }); if (current) await assertCustomerRules(prisma, tenantId(req), data.data, { excludeCustomerId: req.params.id, checkPhone: data.data.phone !== undefined && data.data.phone.trim() !== current.phone.trim(), checkIdNumber: data.data.idNumber !== undefined && normalizeIdNumber(data.data.idNumber ?? "") !== normalizeIdNumber(current.idNumber ?? "") }); const customer = await prisma.customer.updateMany({ where: { id: req.params.id, tenantId: tenantId(req) }, data: { ...data.data, updatedBy: req.userId } }); if (!customer.count) { res.status(404).json({ error: "Customer not found" }); return; } res.json({ customer: await prisma.customer.findUniqueOrThrow({ where: { id: req.params.id } }) }); });
@@ -559,7 +572,7 @@ receptionRouter.get("/reservations", async (req, res) => {
     include: reservationInclude,
     orderBy: sort === "checkIn" ? [{ checkIn: "desc" }, { createdAt: "desc" }] : [{ updatedAt: "desc" }],
   });
-  res.json({ reservations: await withCreditOutstanding(tenantId(req), reservations) });
+  res.json({ reservations: await withExpectedBalance(tenantId(req), await withCreditOutstanding(tenantId(req), reservations)) });
 });
 
 receptionRouter.get("/reservations/:id", async (req, res) => {
