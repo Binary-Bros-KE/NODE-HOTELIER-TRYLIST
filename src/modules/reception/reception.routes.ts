@@ -112,6 +112,8 @@ const reservationUpdateSchema = z.object({
   adults: z.coerce.number().int().min(1).optional(),
   children: z.coerce.number().int().min(0).optional(),
   mealPlan: z.enum(MEAL_PLANS).optional(),
+  // The rate the stay is sold at: required when the (new) room's type is sold by rate, null for a type without rates.
+  rateId: z.string().trim().min(1).nullable().optional(),
   notes: optionalText(500),
 });
 
@@ -205,7 +207,7 @@ async function logActivity(
   });
 }
 
-const STAY_FIELDS = { checkIn: "Check-in", checkOut: "Check-out", roomId: "Room", customerId: "Guest", adults: "Adults", children: "Children", mealPlan: "Meal plan", source: "Source", bookingDate: "Booking date", notes: "Notes" } as const;
+const STAY_FIELDS = { checkIn: "Check-in", checkOut: "Check-out", roomId: "Room", customerId: "Guest", adults: "Adults", children: "Children", mealPlan: "Meal plan", source: "Source", bookingDate: "Booking date", notes: "Notes", rateName: "Rate" } as const;
 const TERMS_FIELDS = { roomSaleType: "Room sale", complimentaryReason: "Complimentary reason", discountType: "Discount type", discountValue: "Discount", discountBasis: "Discount applies to", discountReason: "Discount reason" } as const;
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -666,10 +668,33 @@ receptionRouter.patch("/reservations/:id", async (req, res) => {
     res.status(409).json({ error: "This room is already booked for those dates" });
     return;
   }
+  // Re-price the booking as changed: a new room or rate must be one the room is sold at, and a
+  // deposit already taken can never end up larger than what the changed stay costs.
+  const { rateId: rateChoice, ...fields } = data.data;
+  const pricingChanged = fields.roomId !== undefined || fields.checkIn !== undefined || fields.checkOut !== undefined || fields.adults !== undefined || fields.children !== undefined || rateChoice !== undefined;
+  let priced: { rateId: string | null; rateName: string | null; mealPlan?: (typeof MEAL_PLANS)[number] } | null = null;
+  if (pricingChanged) {
+    const room = await prisma.room.findFirst({ where: { id: next.roomId, tenantId: tid } });
+    if (!room) { res.status(400).json({ error: "Choose a room from this property" }); return; }
+    const rateId = rateChoice !== undefined ? rateChoice : next.roomId === current.roomId ? current.rateId : null;
+    const tax = await taxDefaults(tid);
+    const charge = await resolveRoomCharge(prisma, room, { rateId, mealPlan: rateId ? undefined : next.mealPlan, headcount: next.adults + next.children }, next.checkIn, next.checkOut, tax);
+    priced = { rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge) };
+    const folio = await prisma.folio.findUnique({ where: { reservationId: current.id }, include: { lineItems: true, payments: true } });
+    if (folio && folio.payments.length > 0) {
+      const balance = await expectedStayBalance(prisma, { ...next, ...priced, room }, folio, tax);
+      if (balance < -0.01) {
+        const paid = folio.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+        res.status(409).json({ error: `The deposit already paid (KSh ${paid.toLocaleString("en-KE")}) is more than this booking would cost after the change (KSh ${round2(paid + balance).toLocaleString("en-KE")}). Choose dates or a room that cost at least the deposit.` });
+        return;
+      }
+    }
+  }
   const actor = await resolveActor(tid, req);
   const reservation = await prisma.$transaction(async (tx) => {
-    await tx.reservation.update({ where: { id: current.id }, data: { ...data.data, updatedBy: req.userId } });
-    await logActivity(tx, tid, current.id, "UPDATED", "Reservation details updated", actor, { changes: changedFields(current as unknown as Record<string, unknown>, data.data as Record<string, unknown>, STAY_FIELDS) });
+    const updates = { ...fields, ...(priced ?? {}) };
+    await tx.reservation.update({ where: { id: current.id }, data: { ...updates, updatedBy: req.userId } });
+    await logActivity(tx, tid, current.id, "UPDATED", "Reservation details updated", actor, { changes: changedFields(current as unknown as Record<string, unknown>, updates as Record<string, unknown>, STAY_FIELDS) });
     return tx.reservation.findUniqueOrThrow({ where: { id: current.id }, include: reservationInclude });
   });
   res.json({ reservation });
