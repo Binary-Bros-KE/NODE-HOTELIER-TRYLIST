@@ -118,7 +118,11 @@ const reservationUpdateSchema = z.object({
 });
 
 const cancelSchema = z.object({ cancellationReason: z.enum(CANCELLATION_REASONS), cancellationNotes: optionalText(500) });
-const checkInSchema = z.object({ mealPlan: z.enum(MEAL_PLANS).optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional(), adults: z.coerce.number().int().min(1).optional(), children: z.coerce.number().int().min(0).optional() }).default({});
+const checkInSchema = z.object({
+  // An early arrival: the day the guest actually arrives (YYYY-MM-DD), earlier than the booked check-in.
+  // The stay then starts that day and the extra nights are charged.
+  arrivedOn: z.string().regex(/^d{4}-d{2}-d{2}$/).optional(),
+  mealPlan: z.enum(MEAL_PLANS).optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional(), adults: z.coerce.number().int().min(1).optional(), children: z.coerce.number().int().min(0).optional() }).default({});
 const extendSchema = z.object({ checkOut: z.coerce.date(), quantityOverride: z.coerce.number().positive().optional() });
 const shortenSchema = z.object({ checkOut: z.coerce.date() });
 const roomChargeSchema = z.object({ roomId: z.string().cuid().optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional() }).default({});
@@ -734,16 +738,31 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
   const current = await prisma.reservation.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { customer: true, room: { include: { roomType: true } }, folio: { include: { lineItems: { orderBy: { createdAt: "asc" } } } } } });
   if (!current) { res.status(404).json({ error: "Reservation not found" }); return; }
   if (!["PENDING", "CONFIRMED"].includes(current.status)) { res.status(409).json({ error: "Only a pending or confirmed reservation can be checked in" }); return; }
+  let checkIn = current.checkIn;
+  if (data.data.arrivedOn) {
+    const arrived = new Date(`${data.data.arrivedOn}T00:00:00.000Z`);
+    // Only a nightly booking (stored at midnight) moves by whole days; an hourly one is re-booked instead.
+    const nightly = current.checkIn.toISOString().endsWith("T00:00:00.000Z");
+    // The arrival day comes from the desk's own calendar: never more than a day off the server's.
+    if (!nightly) { res.status(409).json({ error: "This booking is by the hour - edit its start time instead" }); return; }
+    if (Math.abs(arrived.getTime() - Date.now()) > 36 * 3_600_000) { res.status(400).json({ error: "The arrival day must be today" }); return; }
+    if (arrived >= current.checkIn) { res.status(400).json({ error: "This guest isn't arriving early" }); return; }
+    if (!(await roomIsAvailable({ tenantId: tid, roomId: current.roomId, checkIn: arrived, checkOut: current.checkOut, excludeId: current.id }))) {
+      res.status(409).json({ error: `Room ${current.room.number} is taken by another booking before ${current.checkIn.toISOString().slice(0, 10)}. Move this guest to a free room with Edit booking, then check in.` });
+      return;
+    }
+    checkIn = arrived;
+  }
   const mealPlan = data.data.mealPlan ?? current.mealPlan;
   const rateId = data.data.rateId ?? current.rateId;
   const adults = data.data.adults ?? current.adults;
   const children = data.data.children ?? current.children;
-  const charge = await resolveRoomCharge(prisma, current.room, { rateId, mealPlan: rateId ? undefined : mealPlan, headcount: adults + children, quantityOverride: data.data.quantityOverride }, current.checkIn, current.checkOut, await taxDefaults(tid));
+  const charge = await resolveRoomCharge(prisma, current.room, { rateId, mealPlan: rateId ? undefined : mealPlan, headcount: adults + children, quantityOverride: data.data.quantityOverride }, checkIn, current.checkOut, await taxDefaults(tid));
   const actor = await resolveActor(tid, req);
   const deskError = await deskSellsRoomsError(tid, actor.locationId);
   if (deskError) { res.status(409).json({ error: deskError }); return; }
   const reservation = await prisma.$transaction(async (tx) => {
-    await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), adults, children, updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", checkIn, mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), adults, children, updatedBy: req.userId } });
     await tx.room.update({ where: { id: current.roomId }, data: { status: "OCCUPIED" } });
     if (current.folio) {
       await tx.folioLineItem.create({
@@ -761,6 +780,9 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
         },
       });
       await syncRoomAdjustment(tx, tid, current.id, req.userId);
+    }
+    if (checkIn.getTime() !== current.checkIn.getTime()) {
+      await logActivity(tx, tid, current.id, "UPDATED", `Arrived early: stay moved to start ${checkIn.toISOString().slice(0, 10)} (booked from ${current.checkIn.toISOString().slice(0, 10)})`, actor, { changes: changedFields({ checkIn: current.checkIn }, { checkIn }, { checkIn: "Check-in" }) });
     }
     await logActivity(tx, tid, current.id, "CHECKED_IN", "Checked in", actor);
     return tx.reservation.findUniqueOrThrow({ where: { id: current.id }, include: reservationInclude });
