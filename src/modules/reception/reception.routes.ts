@@ -121,7 +121,7 @@ const cancelSchema = z.object({ cancellationReason: z.enum(CANCELLATION_REASONS)
 const checkInSchema = z.object({
   // An early arrival: the day the guest actually arrives (YYYY-MM-DD), earlier than the booked check-in.
   // The stay then starts that day and the extra nights are charged.
-  arrivedOn: z.string().regex(/^d{4}-d{2}-d{2}$/).optional(),
+  arrivedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   mealPlan: z.enum(MEAL_PLANS).optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional(), adults: z.coerce.number().int().min(1).optional(), children: z.coerce.number().int().min(0).optional() }).default({});
 const extendSchema = z.object({ checkOut: z.coerce.date(), quantityOverride: z.coerce.number().positive().optional() });
 const shortenSchema = z.object({ checkOut: z.coerce.date() });
