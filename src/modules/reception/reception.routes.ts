@@ -93,6 +93,8 @@ const reservationCreateFields = z.object({
   // e.g. rounding a 4.3-hour stay to 4 or 5, or a headcount rate to the
   // actual number of attendees rather than just "adults".
   quantityOverride: z.coerce.number().positive().optional(),
+  // Kids having breakfast every morning of the stay, billed at the kids' breakfast price (walk-in check-in only).
+  kidsBreakfast: z.coerce.number().int().min(0).max(20).optional(),
   notes: optionalText(500),
   // Walk-ins submit CHECKED_IN directly to skip the Pending→Confirmed hop.
   status: z.enum(["PENDING", "CONFIRMED", "CHECKED_IN"]).default("PENDING"),
@@ -122,7 +124,9 @@ const checkInSchema = z.object({
   // An early arrival: the day the guest actually arrives (YYYY-MM-DD), earlier than the booked check-in.
   // The stay then starts that day and the extra nights are charged.
   arrivedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  mealPlan: z.enum(MEAL_PLANS).optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional(), adults: z.coerce.number().int().min(1).optional(), children: z.coerce.number().int().min(0).optional() }).default({});
+  mealPlan: z.enum(MEAL_PLANS).optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional(), adults: z.coerce.number().int().min(1).optional(), children: z.coerce.number().int().min(0).optional(),
+  // Kids having breakfast every morning of the stay, billed at the kids' breakfast price.
+  kidsBreakfast: z.coerce.number().int().min(0).max(20).optional() }).default({});
 const extendSchema = z.object({ checkOut: z.coerce.date(), quantityOverride: z.coerce.number().positive().optional() });
 const shortenSchema = z.object({ checkOut: z.coerce.date() });
 const roomChargeSchema = z.object({ roomId: z.string().cuid().optional(), rateId: z.string().trim().min(1).optional(), quantityOverride: z.coerce.number().positive().optional() }).default({});
@@ -641,7 +645,7 @@ receptionRouter.post("/reservations", async (req, res) => {
   const data = reservationSchema.safeParse(req.body);
   if (!data.success) { invalid(res, "reservation", data.error.flatten()); return; }
   const tid = tenantId(req);
-  const { status, roomSaleType, complimentaryReason, discountType, discountValue, discountBasis, discountReason, quantityOverride, ...fields } = data.data;
+  const { status, roomSaleType, complimentaryReason, discountType, discountValue, discountBasis, discountReason, quantityOverride, kidsBreakfast, ...fields } = data.data;
   const terms = normalizeTerms({ roomSaleType, complimentaryReason, discountType, discountValue, discountBasis, discountReason });
   const [customer, room, available, actor] = await Promise.all([
     prisma.customer.findFirst({ where: { id: fields.customerId, tenantId: tid } }),
@@ -656,6 +660,8 @@ receptionRouter.post("/reservations", async (req, res) => {
 
   const tax = await taxDefaults(tid);
   const charge = await resolveRoomCharge(prisma, room, { rateId: fields.rateId, headcount: fields.adults + fields.children, quantityOverride }, fields.checkIn, fields.checkOut, tax);
+  const kids = status === "CHECKED_IN" && kidsBreakfast ? await stayKidsBreakfast(tid, kidsBreakfast, fields.checkIn, fields.checkOut) : null;
+  if (kids && "error" in kids) { res.status(409).json({ error: kids.error }); return; }
   // A deposit taken with the booking (optional): checked up front, then saved with the booking - both or neither.
   const depositParsed = req.body?.deposit == null ? null : paymentSchema.safeParse(req.body.deposit);
   if (depositParsed && !depositParsed.success) { invalid(res, "deposit", depositParsed.error.flatten()); return; }
@@ -675,6 +681,10 @@ receptionRouter.post("/reservations", async (req, res) => {
       await addRoomLine(tx, charge, { tenantId: tid, folioId: folio.id, label: charge.label, quantity: charge.quantity, createdBy: req.userId });
       await syncRoomAdjustment(tx, tid, created.id, req.userId);
       await logActivity(tx, tid, created.id, "CHECKED_IN", "Checked in", actor);
+      if (kids) {
+        const labels = await postBreakfast(tx, { tenantId: tid, folioId: folio.id, adults: 0, ...kids, tax, createdBy: req.userId });
+        await logActivity(tx, tid, created.id, "CHARGE_ADDED", `Breakfast added - ${labels.join(", ")}`, actor);
+      }
     }
     if (deposit) await writeStayDeposit(tx, tid, { ...created, room }, folio.id, deposit.input, { reference: deposit.reference, transactionNo: deposit.transactionNo, tax, actor, userId: req.userId });
     return tx.reservation.findUniqueOrThrow({ where: { id: created.id }, include: reservationInclude });
@@ -790,6 +800,8 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
   // Charged at the price it was booked at, unless a different rate is chosen at the desk.
   const keepsPrice = !data.data.rateId || data.data.rateId === current.rateId;
   const charge = await resolveRoomCharge(prisma, current.room, { rateId, mealPlan: rateId ? undefined : mealPlan, headcount: adults + children, quantityOverride: data.data.quantityOverride, agreedPrice: keepsPrice ? current.agreedPrice : null }, checkIn, current.checkOut, await taxDefaults(tid));
+  const kids = data.data.kidsBreakfast ? await stayKidsBreakfast(tid, data.data.kidsBreakfast, checkIn, current.checkOut) : null;
+  if (kids && "error" in kids) { res.status(409).json({ error: kids.error }); return; }
   const actor = await resolveActor(tid, req);
   const deskError = await deskSellsRoomsError(tid, actor.locationId);
   if (deskError) { res.status(409).json({ error: deskError }); return; }
@@ -804,6 +816,10 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
       await logActivity(tx, tid, current.id, "UPDATED", `Arrived early: stay moved to start ${checkIn.toISOString().slice(0, 10)} (booked from ${current.checkIn.toISOString().slice(0, 10)})`, actor, { changes: changedFields({ checkIn: current.checkIn }, { checkIn }, { checkIn: "Check-in" }) });
     }
     await logActivity(tx, tid, current.id, "CHECKED_IN", "Checked in", actor);
+    if (kids && current.folio) {
+      const labels = await postBreakfast(tx, { tenantId: tid, folioId: current.folio.id, adults: 0, ...kids, tax: await taxDefaults(tid), createdBy: req.userId });
+      await logActivity(tx, tid, current.id, "CHARGE_ADDED", `Breakfast added - ${labels.join(", ")}`, actor);
+    }
     return tx.reservation.findUniqueOrThrow({ where: { id: current.id }, include: reservationInclude });
   });
   res.json({ reservation });
@@ -1271,6 +1287,39 @@ const ADDED_BREAKFAST = "ADDED_BREAKFAST:";
 // Tomorrow in Nairobi - breakfast added during a stay is usually for the next morning.
 const nextMorning = () => new Date(Date.now() + 3 * 3_600_000 + 86_400_000).toISOString().slice(0, 10);
 
+const breakfastProfileSelect = { breakfastAdultPrice: true, breakfastChildPrice: true, breakfastLocationId: true } as const;
+
+/** Bills breakfast added from the desk: one line per kind of guest at the property's breakfast
+ * price, credited to the breakfast location. Prices are checked by the caller. Returns the labels. */
+async function postBreakfast(
+  tx: Prisma.TransactionClient,
+  args: { tenantId: string; folioId: string; adults: number; children: number; mornings: number; firstMorning: string; tax: TaxFallback | undefined; createdBy?: string | null },
+) {
+  const profile = await tx.businessProfile.findUnique({ where: { tenantId: args.tenantId }, select: breakfastProfileSelect });
+  const { adults, children, mornings, firstMorning, tax } = args;
+  const lineTax = { taxRate: tax?.taxRate != null ? Number(tax.taxRate) : null, taxMode: tax?.taxMode ?? null, taxTreatment: tax?.taxTreatment ?? null };
+  const morningText = `${mornings} morning${mornings === 1 ? "" : "s"}`;
+  const rows = [
+    ...(adults > 0 ? [{ label: `Adult breakfast - ${adults} x ${morningText}`, amount: Number(profile?.breakfastAdultPrice ?? 0), quantity: adults * mornings, sourceRefId: `${ADDED_BREAKFAST}ADULTS:${adults}:${firstMorning}:${mornings}` }] : []),
+    ...(children > 0 ? [{ label: `Kids breakfast - ${children} x ${morningText}`, amount: Number(profile?.breakfastChildPrice ?? 0), quantity: children * mornings, sourceRefId: `${ADDED_BREAKFAST}KIDS:${children}:${firstMorning}:${mornings}` }] : []),
+  ];
+  for (const row of rows) {
+    await tx.folioLineItem.create({ data: { tenantId: args.tenantId, folioId: args.folioId, source: "BREAKFAST", ...row, ...lineTax, revenueLocationId: profile?.breakfastLocationId ?? null, createdBy: args.createdBy } });
+  }
+  await syncStayInvoicesForFolio(tx, args.folioId);
+  return rows.map((r) => r.label);
+}
+
+/** Kids' breakfast chosen at check-in: every morning of the stay, from the morning after the
+ * first night. Only for a nightly stay, and only once the kids' price is set. */
+async function stayKidsBreakfast(tid: string, children: number, checkIn: Date, checkOut: Date): Promise<{ children: number; mornings: number; firstMorning: string } | { error: string }> {
+  if (!checkIn.toISOString().endsWith("T00:00:00.000Z")) return { error: "Kids' breakfast at check-in is only for stays by the night - add it on the stay instead" };
+  const profile = await prisma.businessProfile.findUnique({ where: { tenantId: tid }, select: { breakfastChildPrice: true } });
+  if (!(Number(profile?.breakfastChildPrice ?? 0) > 0)) return { error: "Set the kids' breakfast price first (Room Management > Breakfast)" };
+  const mornings = Math.max(1, Math.round((checkOut.getTime() - checkIn.getTime()) / 86_400_000));
+  return { children, mornings, firstMorning: new Date(checkIn.getTime() + 86_400_000).toISOString().slice(0, 10) };
+}
+
 receptionRouter.post("/reservations/:id/folio/breakfast", async (req, res) => {
   const data = breakfastChargeSchema.safeParse(req.body);
   if (!data.success) { invalid(res, "breakfast", data.error.flatten()); return; }
@@ -1278,29 +1327,17 @@ receptionRouter.post("/reservations/:id/folio/breakfast", async (req, res) => {
   const reservation = await prisma.reservation.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { folio: true } });
   if (!reservation || !reservation.folio) { res.status(404).json({ error: "Reservation not found" }); return; }
   if (reservation.status !== "CHECKED_IN") { res.status(409).json({ error: "Breakfast can only be added to a checked-in stay" }); return; }
-  const profile = await prisma.businessProfile.findUnique({ where: { tenantId: tid }, select: { breakfastAdultPrice: true, breakfastChildPrice: true, breakfastLocationId: true } });
-  const adultPrice = Number(profile?.breakfastAdultPrice ?? 0);
-  const childPrice = Number(profile?.breakfastChildPrice ?? 0);
+  const profile = await prisma.businessProfile.findUnique({ where: { tenantId: tid }, select: breakfastProfileSelect });
   const { adults, children, mornings } = data.data;
-  const firstMorning = data.data.firstMorning ?? nextMorning();
-  if ((adults > 0 && !(adultPrice > 0)) || (children > 0 && !(childPrice > 0))) {
+  if ((adults > 0 && !(Number(profile?.breakfastAdultPrice ?? 0) > 0)) || (children > 0 && !(Number(profile?.breakfastChildPrice ?? 0) > 0))) {
     res.status(409).json({ error: "Set the breakfast prices first (Room Management > Breakfast)" });
     return;
   }
   const tax = await taxDefaults(tid);
-  const lineTax = { taxRate: tax?.taxRate != null ? Number(tax.taxRate) : null, taxMode: tax?.taxMode ?? null, taxTreatment: tax?.taxTreatment ?? null };
-  const morningText = `${mornings} morning${mornings === 1 ? "" : "s"}`;
-  const rows = [
-    ...(adults > 0 ? [{ label: `Adult breakfast - ${adults} x ${morningText}`, amount: adultPrice, quantity: adults * mornings, sourceRefId: `${ADDED_BREAKFAST}ADULTS:${adults}:${firstMorning}:${mornings}` }] : []),
-    ...(children > 0 ? [{ label: `Kids breakfast - ${children} x ${morningText}`, amount: childPrice, quantity: children * mornings, sourceRefId: `${ADDED_BREAKFAST}KIDS:${children}:${firstMorning}:${mornings}` }] : []),
-  ];
   const actor = await resolveActor(tid, req);
   await prisma.$transaction(async (tx) => {
-    for (const row of rows) {
-      await tx.folioLineItem.create({ data: { tenantId: tid, folioId: reservation.folio!.id, source: "BREAKFAST", ...row, ...lineTax, revenueLocationId: profile?.breakfastLocationId ?? null, createdBy: req.userId } });
-    }
-    await syncStayInvoicesForFolio(tx, reservation.folio!.id);
-    await logActivity(tx, tid, reservation.id, "CHARGE_ADDED", `Breakfast added - ${rows.map((r) => r.label).join(", ")}`, actor);
+    const labels = await postBreakfast(tx, { tenantId: tid, folioId: reservation.folio!.id, adults, children, mornings, firstMorning: data.data.firstMorning ?? nextMorning(), tax, createdBy: req.userId });
+    await logActivity(tx, tid, reservation.id, "CHARGE_ADDED", `Breakfast added - ${labels.join(", ")}`, actor);
   });
   const updated = await prisma.reservation.findUniqueOrThrow({ where: { id: reservation.id }, include: reservationInclude });
   res.status(201).json({ reservation: updated, totals: folioTotals(updated.folio, tax) });
