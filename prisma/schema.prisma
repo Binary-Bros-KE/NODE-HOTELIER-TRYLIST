@@ -200,8 +200,6 @@ enum PosOrderSaleType {
   COMPLIMENTARY
 }
 
-
-
 enum TableStatus {
   AVAILABLE
   OCCUPIED
@@ -712,6 +710,10 @@ model RoomRate {
   name              String
   mealPlan          MealPlan?
   price             Decimal        @db.Decimal(12, 2)
+  // How many adult breakfasts the price includes per night (Single B&B 1, Double B&B 2).
+  // With the property's breakfast price set, the breakfast share is billed on its own
+  // line credited to the breakfast location (the restaurant), the rest as the room.
+  breakfastAdults   Int            @default(0)
   unitId            String?
   createdAt         DateTime       @default(now())
   updatedAt         DateTime       @updatedAt
@@ -1438,34 +1440,40 @@ enum FolioLineSource {
   AD_HOC
   // Negative line: a room discount or a complimentary room's write-off.
   DISCOUNT
+  // Breakfast: the share of a B&B rate (sourceRefId RATE_BREAKFAST:<room line id>), or
+  // one added from the stay. Its revenue belongs to revenueLocationId (the restaurant).
+  BREAKFAST
 }
 
 model FolioLineItem {
-  id           String          @id @default(cuid())
-  tenantId     String
-  folioId      String
-  source       FolioLineSource
-  label        String
-  amount       Decimal         @db.Decimal(12, 2)
+  id                String          @id @default(cuid())
+  tenantId          String
+  folioId           String
+  source            FolioLineSource
+  label             String
+  amount            Decimal         @db.Decimal(12, 2)
   // Decimal, not Int — an auto-calculated HOURS/MINUTES charge (e.g. a 4.3
   // hour stay) is a legitimate quantity on its own, and every quantity here
   // is a user-overridable suggestion in the first place (see
   // UnitMeasurementKind), so it should never be silently rounded on the way
   // in.
-  quantity     Decimal         @default(1) @db.Decimal(12, 3)
+  quantity          Decimal         @default(1) @db.Decimal(12, 3)
   // Tax snapshot at the time the line was charged (resolved: item override ??
   // BusinessProfile default), same convention as PosOrderItem — null only on
   // rows written before this existed. A DISCOUNT line carries the same tax
   // settings as the ROOM charge it writes off, so folioTotals nets correctly.
-  taxRate      Decimal?        @db.Decimal(5, 2)
-  taxMode      TaxMode?
-  taxTreatment TaxTreatment?
-  sourceRefId  String?
-  createdAt    DateTime        @default(now())
-  createdBy    String?
-  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  folio        Folio           @relation(fields: [folioId], references: [id], onDelete: Cascade)
-  payments     FolioPayment[]
+  taxRate           Decimal?        @db.Decimal(5, 2)
+  taxMode           TaxMode?
+  taxTreatment      TaxTreatment?
+  sourceRefId       String?
+  // The department the sale counts for, when it isn't the stay's own (breakfast: the restaurant).
+  revenueLocationId String?
+  revenueLocation   Location?       @relation("FolioLineRevenueLocation", fields: [revenueLocationId], references: [id], onDelete: SetNull)
+  createdAt         DateTime        @default(now())
+  createdBy         String?
+  tenant            Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  folio             Folio           @relation(fields: [folioId], references: [id], onDelete: Cascade)
+  payments          FolioPayment[]
 
   @@index([tenantId, folioId])
 }
@@ -2370,11 +2378,11 @@ model Product {
   roomConsumableStandards    RoomConsumableStandard[]
   roomConsumableUsageItems   RoomConsumableUsageItem[]
   roomConsumableStocks       RoomConsumableStock[]
+  storeUsageItems            StoreUsageItem[]
 
   @@unique([tenantId, sku])
   @@unique([tenantId, barcode])
   @@index([tenantId, categoryId])
-  storeUsageItems          StoreUsageItem[]
 }
 
 // One live running balance per (product, location) — a location "carries"
@@ -2501,29 +2509,29 @@ enum OrderServeMode {
 // name is required; everything else here just makes a location easier to
 // identify and reach, not something the POS logic depends on.
 model Location {
-  id                     String                 @id @default(cuid())
-  tenantId               String
-  tenant                 Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  name                   String
-  type                   LocationType
-  description            String?
-  address                String?
-  managerId              String?
-  manager                Employee?              @relation("LocationManager", fields: [managerId], references: [id], onDelete: SetNull)
-  primaryPhone           String?
-  secondaryPhone         String?
-  email                  String?
+  id                       String                 @id @default(cuid())
+  tenantId                 String
+  tenant                   Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name                     String
+  type                     LocationType
+  description              String?
+  address                  String?
+  managerId                String?
+  manager                  Employee?              @relation("LocationManager", fields: [managerId], references: [id], onDelete: SetNull)
+  primaryPhone             String?
+  secondaryPhone           String?
+  email                    String?
   // Stored as "HH:MM" (24h) — a daily recurring time, not a specific date.
-  openingTime            String?
-  closingTime            String?
-  isActive               Boolean                @default(true)
+  openingTime              String?
+  closingTime              String?
+  isActive                 Boolean                @default(true)
   // Selling permissions — which sale categories this location's POS shows.
   // Default true across the board so every existing location keeps behaving
   // exactly as it does today until someone deliberately unchecks one.
-  canSellRooms           Boolean                @default(true)
-  canSellMenu            Boolean                @default(true)
-  canSellServices        Boolean                @default(true)
-  canSellProducts        Boolean                @default(true)
+  canSellRooms             Boolean                @default(true)
+  canSellMenu              Boolean                @default(true)
+  canSellServices          Boolean                @default(true)
+  canSellProducts          Boolean                @default(true)
   // How a FOOD-channel order at this location gets to SERVED:
   //  KITCHEN — full ticket (OPEN -> PREPARING -> READY), a waiter serves it.
   //  COUNTER — no kitchen prep, but a human still has to hand it over: the
@@ -2533,77 +2541,79 @@ model Location {
   //    them, and who staffs that counter changes day to day.
   //  DIRECT — served the instant it's rung up, no human confirmation step
   //    (a bakery/café counter that hands the item over on the spot).
-  serveMode              OrderServeMode         @default(KITCHEN)
+  serveMode                OrderServeMode         @default(KITCHEN)
   // KITCHEN-mode locations only: the chef must request the recipe's
   // ingredients from the store and wait for the storekeeper to dispatch them
   // before a ticket can be started. dispatchFromLocationId is the Store that
   // supplies this kitchen (falls back to the first STORE location).
-  requireStoreDispatch   Boolean                @default(false)
+  requireStoreDispatch     Boolean                @default(false)
   // Store-dispatch locations only: no kitchen step. The moment the store dispatches an
   // order's ingredients it is READY for the waiter (added rounds likewise), and it
   // never appears on the kitchen screen.
-  skipKitchenAfterDispatch Boolean              @default(false)
+  skipKitchenAfterDispatch Boolean                @default(false)
   // Off by default: a store-dispatch kitchen can't post what the store doesn't hold.
   // On: orders post anyway and go to the store request; the store sends only what it has.
-  allowOutOfStockOrders  Boolean                @default(false)
+  allowOutOfStockOrders    Boolean                @default(false)
   // Queue the store's dispatch slip to the store's printer the moment an order
   // is posted (true), or leave printing to the storekeeper's Print button (false).
-  dispatchAutoPrint      Boolean                @default(true)
+  dispatchAutoPrint        Boolean                @default(true)
   // How many copies of each auto-printed slip (e.g. one stays at the store, one goes to the kitchen).
-  dispatchSlipCopies     Int                    @default(1)
+  dispatchSlipCopies       Int                    @default(1)
   // COUNTER-mode locations: print an order ticket on this location's default
   // printer whenever a waiter posts an order or changes one (added, changed or
   // removed items, a cancellation) - what the barman works from. Not a receipt.
-  orderTicketAutoPrint   Boolean                @default(false)
-  dispatchFromLocationId String?
+  orderTicketAutoPrint     Boolean                @default(false)
+  dispatchFromLocationId   String?
   // Free-text blocks a document can print above/below its body, specific to
   // this location (e.g. a branch's own thank-you note or return policy).
   // Null means "use nothing" — the document falls back to its own default.
-  receiptHeader          String?                @db.Text
-  receiptFooter          String?                @db.Text
-  invoiceHeader          String?                @db.Text
-  invoiceFooter          String?                @db.Text
-  quotationHeader        String?                @db.Text
-  quotationFooter        String?                @db.Text
-  createdAt              DateTime               @default(now())
-  updatedAt              DateTime               @updatedAt
-  menuItems              MenuItem[]
-  employees              Employee[]             @relation("LocationStaff")
-  defaultForEmployees    Employee[]             @relation("EmployeeDefaultLocation")
-  orders                 PosOrder[]
-  transactions           Transaction[]
-  membershipPayments     MembershipPayment[]
-  memberships            Membership[]
-  expenses               Expense[]
-  productStocks          ProductStock[]
-  inventoryMovements     InventoryMovement[]
-  services               Service[]
-  reservations           Reservation[]
-  customers              Customer[]
-  reservationActivities  ReservationActivity[]
-  assets                 Asset[]
-  tables                 Table[]
-  purchases              Purchase[]             @relation("PurchaseLocation")
-  goodsReceipts          GoodsReceipt[]
-  stockReceipts          StockReceipt[]
-  stockTransfersFrom     StockTransfer[]        @relation("StockTransferFrom")
-  stockTransfersTo       StockTransfer[]        @relation("StockTransferTo")
-  stockRequestsFrom      StockRequest[]         @relation("StockRequestFrom")
-  stockRequestsTo        StockRequest[]         @relation("StockRequestTo")
-  dispatchRequestsFrom   StockDispatchRequest[] @relation("DispatchFrom")
-  dispatchRequestsTo     StockDispatchRequest[] @relation("DispatchTo")
-  printJobs              PrintJob[]
-  printers               Printer[]
-  appointments           Appointment[]
-  commercialDocuments    CommercialDocument[]
-  roomConsumableUsages   RoomConsumableUsage[]
-  mpesaConfig            LocationMpesaConfig?
-  mpesaStkRequests       MpesaStkRequest[]
-  websiteBookingSites    TenantWebsite[]        @relation("WebsiteBookingLocation")
+  receiptHeader            String?                @db.Text
+  receiptFooter            String?                @db.Text
+  invoiceHeader            String?                @db.Text
+  invoiceFooter            String?                @db.Text
+  quotationHeader          String?                @db.Text
+  quotationFooter          String?                @db.Text
+  createdAt                DateTime               @default(now())
+  updatedAt                DateTime               @updatedAt
+  menuItems                MenuItem[]
+  employees                Employee[]             @relation("LocationStaff")
+  defaultForEmployees      Employee[]             @relation("EmployeeDefaultLocation")
+  orders                   PosOrder[]
+  transactions             Transaction[]
+  membershipPayments       MembershipPayment[]
+  memberships              Membership[]
+  expenses                 Expense[]
+  productStocks            ProductStock[]
+  inventoryMovements       InventoryMovement[]
+  services                 Service[]
+  reservations             Reservation[]
+  customers                Customer[]
+  reservationActivities    ReservationActivity[]
+  assets                   Asset[]
+  tables                   Table[]
+  purchases                Purchase[]             @relation("PurchaseLocation")
+  goodsReceipts            GoodsReceipt[]
+  stockReceipts            StockReceipt[]
+  stockTransfersFrom       StockTransfer[]        @relation("StockTransferFrom")
+  stockTransfersTo         StockTransfer[]        @relation("StockTransferTo")
+  stockRequestsFrom        StockRequest[]         @relation("StockRequestFrom")
+  stockRequestsTo          StockRequest[]         @relation("StockRequestTo")
+  dispatchRequestsFrom     StockDispatchRequest[] @relation("DispatchFrom")
+  dispatchRequestsTo       StockDispatchRequest[] @relation("DispatchTo")
+  printJobs                PrintJob[]
+  printers                 Printer[]
+  appointments             Appointment[]
+  commercialDocuments      CommercialDocument[]
+  roomConsumableUsages     RoomConsumableUsage[]
+  mpesaConfig              LocationMpesaConfig?
+  mpesaStkRequests         MpesaStkRequest[]
+  websiteBookingSites      TenantWebsite[]        @relation("WebsiteBookingLocation")
+  storeUsagesFrom          StoreUsage[]           @relation("StoreUsageFrom")
+  storeUsagesUsedAt        StoreUsage[]           @relation("StoreUsageUsedAt")
+  breakfastProfiles        BusinessProfile[]      @relation("BreakfastLocation")
+  revenueFolioLines        FolioLineItem[]        @relation("FolioLineRevenueLocation")
 
   @@unique([tenantId, name])
-  storeUsagesFrom        StoreUsage[]           @relation("StoreUsageFrom")
-  storeUsagesUsedAt      StoreUsage[]           @relation("StoreUsageUsedAt")
 }
 
 enum MpesaAccountType {
@@ -2930,7 +2940,6 @@ model PosOrder {
   @@index([tenantId, status, completedAt])
   @@index([tenantId, billGroupId])
 }
-
 
 // One row per movement of a customer's balance: +ve raises it (an order
 // completed on credit), -ve lowers it (a repayment). `balanceAfter` is the
@@ -3810,10 +3819,18 @@ model BusinessProfile {
   // e.g. 9 so a 1am sale still counts toward the night that's still
   // technically open, instead of bleeding into "today." 0 (default)
   // reproduces plain midnight-to-midnight for everyone who never touches it.
-  businessDayStartHour Int @default(0)
+  businessDayStartHour Int     @default(0)
   // Super Admin setting: new and edited customers must carry a real phone number
   // (no "0000" placeholders). Off: the phone may be left blank.
   requireCustomerPhone Boolean @default(false)
+
+  // Room breakfast: what one adult's / one child's breakfast costs, and the location whose
+  // revenue it is. With the adult price set, a B&B rate's breakfast share is billed apart
+  // from the room (see RoomRate.breakfastAdults).
+  breakfastAdultPrice Decimal?  @db.Decimal(12, 2)
+  breakfastChildPrice Decimal?  @db.Decimal(12, 2)
+  breakfastLocationId String?
+  breakfastLocation   Location? @relation("BreakfastLocation", fields: [breakfastLocationId], references: [id], onDelete: SetNull)
 
   primaryPhone     String?
   alternativePhone String?
@@ -4235,7 +4252,6 @@ model WebsiteInquiry {
 
   @@index([tenantId, status, createdAt])
 }
-
 
 // Store usage: stock taken out of the store and used up there and then - staff
 // meals, a conference, a complimentary event - for any product, including ones

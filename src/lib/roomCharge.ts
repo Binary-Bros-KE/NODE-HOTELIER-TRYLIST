@@ -51,6 +51,10 @@ export type RoomCharge = {
   taxRate: number | null;
   taxMode: TaxMode | null;
   taxTreatment: TaxTreatment | null;
+  /** The breakfast a B&B rate includes, billed on its own line for the restaurant:
+   * `amount` per unit (adults x the adult breakfast price), already taken out of
+   * `amount` above. Null when the rate has none or the property sets no breakfast price. */
+  breakfast: { amount: number; adults: number; label: string; locationId: string | null } | null;
 };
 
 type RoomLike = { id: string; number: string; nightlyRate: Prisma.Decimal | number; roomTypeId: string };
@@ -90,7 +94,8 @@ export async function resolveRoomCharge(
       taxRate: true,
       taxMode: true,
       taxTreatment: true,
-      rates: { select: { id: true, name: true, price: true, mealPlan: true, unit: { select: { name: true, measurementKind: true } } }, orderBy: { name: "asc" } },
+      tenant: { select: { businessProfile: { select: { breakfastAdultPrice: true, breakfastLocationId: true } } } },
+      rates: { select: { id: true, name: true, price: true, mealPlan: true, breakfastAdults: true, unit: { select: { name: true, measurementKind: true } } }, orderBy: { name: "asc" } },
     },
   });
   const tax = {
@@ -102,11 +107,19 @@ export async function resolveRoomCharge(
   const quantityFor = (kind: string | null | undefined) =>
     selection.quantityOverride != null ? Math.max(0.01, selection.quantityOverride) : unitQuantity(kind, checkIn, checkOut, selection.headcount);
   if (type.rates.length === 0) {
-    return { amount: Number(room.nightlyRate), quantity: quantityFor(type.priceUnit?.measurementKind), label: base, rateId: null, rateName: null, mealPlan: null, unitName: type.priceUnit?.name ?? null, ...tax };
+    return { amount: Number(room.nightlyRate), quantity: quantityFor(type.priceUnit?.measurementKind), label: base, rateId: null, rateName: null, mealPlan: null, unitName: type.priceUnit?.name ?? null, ...tax, breakfast: null };
   }
   const rate =
     (selection.rateId ? type.rates.find((r) => r.id === selection.rateId) : undefined) ??
     (!selection.rateId && selection.mealPlan ? type.rates.find((r) => r.mealPlan === selection.mealPlan) : undefined);
   if (!rate) throw Object.assign(new Error(`Room ${room.number} (${type.name}) is sold by rate — choose one`), { status: 400 });
-  return { amount: Number(rate.price), quantity: quantityFor(rate.unit?.measurementKind), label: `${base} · ${rate.name}`, rateId: rate.id, rateName: rate.name, mealPlan: rate.mealPlan, unitName: rate.unit?.name ?? null, ...tax };
+  // Breakfast comes out of a nightly rate only: one breakfast per adult per night.
+  const profile = type.tenant.businessProfile;
+  const adultPrice = Number(profile?.breakfastAdultPrice ?? 0);
+  const nightly = !rate.unit?.measurementKind || rate.unit.measurementKind === "DAYS";
+  const breakfastAmount = nightly && rate.breakfastAdults > 0 && adultPrice > 0 ? Math.round(rate.breakfastAdults * adultPrice * 100) / 100 : 0;
+  const breakfast = breakfastAmount > 0 && breakfastAmount < Number(rate.price)
+    ? { amount: breakfastAmount, adults: rate.breakfastAdults, label: `Breakfast - room ${room.number} (${rate.breakfastAdults} adult${rate.breakfastAdults === 1 ? "" : "s"})`, locationId: profile?.breakfastLocationId ?? null }
+    : null;
+  return { amount: Number(rate.price) - (breakfast?.amount ?? 0), quantity: quantityFor(rate.unit?.measurementKind), label: `${base} · ${rate.name}`, rateId: rate.id, rateName: rate.name, mealPlan: rate.mealPlan, unitName: rate.unit?.name ?? null, ...tax, breakfast };
 }

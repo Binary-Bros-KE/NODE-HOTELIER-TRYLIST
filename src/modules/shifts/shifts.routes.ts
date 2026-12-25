@@ -127,7 +127,7 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
     }),
     prisma.folioLineItem.findMany({
       // Sales are gross: a discount never reduces what was sold, and a complimentary room is not a sale.
-      where: { tenantId: tid, createdBy: employeeId, source: { notIn: ["POS_ORDER", "DISCOUNT"] }, createdAt: { gte: from, lte: to }, folio: { reservation: { status: { notIn: ["CANCELLED", "NO_SHOW"] } } }, NOT: { source: "ROOM", folio: { reservation: { roomSaleType: "COMPLIMENTARY" } } } },
+      where: { tenantId: tid, createdBy: employeeId, source: { notIn: ["POS_ORDER", "DISCOUNT"] }, createdAt: { gte: from, lte: to }, folio: { reservation: { status: { notIn: ["CANCELLED", "NO_SHOW"] } } }, NOT: [{ source: "ROOM", folio: { reservation: { roomSaleType: "COMPLIMENTARY" } } }, { source: "BREAKFAST", sourceRefId: { startsWith: "RATE_BREAKFAST:" }, folio: { reservation: { roomSaleType: "COMPLIMENTARY" } } }] },
       select: {
         id: true,
         source: true,
@@ -287,7 +287,7 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
     where: { tenantId: tid, id: { in: stayFolioIds } },
     select: {
       id: true,
-      lineItems: { where: { source: { in: ["ROOM", "DISCOUNT", "AD_HOC"] } }, select: { amount: true, quantity: true, taxRate: true, taxMode: true, taxTreatment: true } },
+      lineItems: { where: { source: { in: ["ROOM", "DISCOUNT", "AD_HOC", "BREAKFAST"] } }, select: { amount: true, quantity: true, taxRate: true, taxMode: true, taxTreatment: true } },
       payments: { select: { amount: true } },
     },
   }) : [];

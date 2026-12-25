@@ -244,6 +244,37 @@ function normalizeTerms(t: { roomSaleType: "PAID" | "COMPLIMENTARY"; complimenta
 
 const ROOM_ADJUSTMENT_REFS = ["ROOM_DISCOUNT", "ROOM_COMPLIMENTARY"];
 
+// A B&B rate's breakfast share sits on its own line beside the room line it came from
+// (sourceRefId RATE_BREAKFAST:<room line id>): same nights, same date, restaurant revenue.
+const RATE_BREAKFAST = "RATE_BREAKFAST:";
+const isRateBreakfast = (line: { source: string; sourceRefId: string | null }) => line.source === "BREAKFAST" && Boolean(line.sourceRefId?.startsWith(RATE_BREAKFAST));
+
+/** Posts a room charge: the room line, plus the rate's breakfast line when it has one. */
+async function addRoomLine(
+  tx: Prisma.TransactionClient,
+  charge: RoomCharge,
+  line: { tenantId: string; folioId: string; label: string; quantity: number; createdBy: string | undefined; sourceRefId?: string; createdAt?: Date },
+) {
+  const tax = { taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment };
+  const room = await tx.folioLineItem.create({ data: { ...line, source: "ROOM", amount: charge.amount, ...tax } });
+  if (charge.breakfast) {
+    await tx.folioLineItem.create({
+      data: {
+        tenantId: line.tenantId, folioId: line.folioId, source: "BREAKFAST", label: charge.breakfast.label, amount: charge.breakfast.amount, quantity: line.quantity, ...tax,
+        sourceRefId: `${RATE_BREAKFAST}${room.id}`, revenueLocationId: charge.breakfast.locationId, createdAt: line.createdAt, createdBy: line.createdBy,
+      },
+    });
+  }
+  return room;
+}
+
+/** Removes the breakfast lines that came with these room lines. */
+async function dropRateBreakfast(tx: Prisma.TransactionClient, folioId: string, roomLineIds?: string[]) {
+  await tx.folioLineItem.deleteMany({
+    where: { folioId, source: "BREAKFAST", ...(roomLineIds ? { sourceRefId: { in: roomLineIds.map((id) => `${RATE_BREAKFAST}${id}`) } } : { sourceRefId: { startsWith: RATE_BREAKFAST } }) },
+  });
+}
+
 /** Recomputes the single write-off line for a stay's room charges from the
  * reservation's terms: a complimentary room is written off in full, a
  * discount takes a percentage (or a fixed amount) off. Idempotent — it
@@ -279,8 +310,14 @@ async function expectedStayBalance(
 ) {
   const charge = await resolveRoomCharge(db, reservation.room, { rateId: reservation.rateId, mealPlan: reservation.rateId ? undefined : reservation.mealPlan, headcount: reservation.adults + reservation.children }, reservation.checkIn, reservation.checkOut, tax);
   const roomTax = { taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment };
-  const off = roomTermsOff(reservation, round2(charge.amount * charge.quantity), charge.quantity);
-  const lines: FolioLineForTax[] = [...folio.lineItems, { amount: charge.amount, quantity: charge.quantity, ...roomTax }, ...(off > 0 ? [{ amount: -off, quantity: 1, ...roomTax }] : [])];
+  const breakfast = charge.breakfast?.amount ?? 0;
+  const off = roomTermsOff(reservation, round2((charge.amount + breakfast) * charge.quantity), charge.quantity);
+  const lines: FolioLineForTax[] = [
+    ...folio.lineItems,
+    { amount: charge.amount, quantity: charge.quantity, ...roomTax },
+    ...(breakfast > 0 ? [{ amount: breakfast, quantity: charge.quantity, ...roomTax }] : []),
+    ...(off > 0 ? [{ amount: -off, quantity: 1, ...roomTax }] : []),
+  ];
   return folioTotals({ lineItems: lines, payments: folio.payments }, tax).balance;
 }
 
@@ -288,7 +325,9 @@ async function applyRoomAdjustment(tx: Prisma.TransactionClient, tid: string, re
   const reservation = await tx.reservation.findUniqueOrThrow({ where: { id: reservationId }, include: { room: true, folio: { include: { lineItems: true } } } });
   if (!reservation.folio) return;
   const roomLines = reservation.folio.lineItems.filter((l) => l.source === "ROOM");
-  const roomTotal = round2(roomLines.reduce((sum, l) => sum + Number(l.amount) * Number(l.quantity), 0));
+  // The terms apply to the rate as sold, so a B&B rate's breakfast share counts too.
+  const rateLines = [...roomLines, ...reservation.folio.lineItems.filter(isRateBreakfast)];
+  const roomTotal = round2(rateLines.reduce((sum, l) => sum + Number(l.amount) * Number(l.quantity), 0));
   const units = roomLines.reduce((sum, l) => sum + Number(l.quantity), 0);
   // The write-off is netted at the same tax settings as the room charges it
   // offsets (they're all the same room/type in the near-universal case), so
@@ -633,20 +672,7 @@ receptionRouter.post("/reservations", async (req, res) => {
     await logActivity(tx, tid, created.id, "CREATED", "Reservation created", actor);
     if (status === "CHECKED_IN") {
       await tx.room.update({ where: { id: room.id }, data: { status: "OCCUPIED" } });
-      await tx.folioLineItem.create({
-        data: {
-          tenantId: tid,
-          folioId: folio.id,
-          source: "ROOM",
-          label: charge.label,
-          amount: charge.amount,
-          quantity: charge.quantity,
-          taxRate: charge.taxRate,
-          taxMode: charge.taxMode,
-          taxTreatment: charge.taxTreatment,
-          createdBy: req.userId,
-        },
-      });
+      await addRoomLine(tx, charge, { tenantId: tid, folioId: folio.id, label: charge.label, quantity: charge.quantity, createdBy: req.userId });
       await syncRoomAdjustment(tx, tid, created.id, req.userId);
       await logActivity(tx, tid, created.id, "CHECKED_IN", "Checked in", actor);
     }
@@ -723,6 +749,7 @@ receptionRouter.patch("/reservations/:id/guests-count", async (req, res) => {
     await tx.reservation.update({ where: { id: current.id }, data: { adults: data.data.adults, children: data.data.children, updatedBy: req.userId } });
     if (roomLines.length === 1 && current.folio) {
       await tx.folioLineItem.update({ where: { id: roomLines[0].id }, data: { quantity: charge.quantity } });
+      await tx.folioLineItem.updateMany({ where: { folioId: current.folio.id, source: "BREAKFAST", sourceRefId: `${RATE_BREAKFAST}${roomLines[0].id}` }, data: { quantity: charge.quantity } });
       await syncRoomAdjustment(tx, tid, current.id, req.userId);
     }
     await logActivity(tx, tid, current.id, "UPDATED", `Guests changed to ${data.data.adults} adult(s), ${data.data.children} child(ren)`, actor, { changes: changedFields(current as unknown as Record<string, unknown>, data.data as Record<string, unknown>, { adults: "Adults", children: "Children" }) });
@@ -765,20 +792,7 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
     await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", checkIn, mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), adults, children, updatedBy: req.userId } });
     await tx.room.update({ where: { id: current.roomId }, data: { status: "OCCUPIED" } });
     if (current.folio) {
-      await tx.folioLineItem.create({
-        data: {
-          tenantId: tid,
-          folioId: current.folio.id,
-          source: "ROOM",
-          label: charge.label,
-          amount: charge.amount,
-          quantity: charge.quantity,
-          taxRate: charge.taxRate,
-          taxMode: charge.taxMode,
-          taxTreatment: charge.taxTreatment,
-          createdBy: req.userId,
-        },
-      });
+      await addRoomLine(tx, charge, { tenantId: tid, folioId: current.folio.id, label: charge.label, quantity: charge.quantity, createdBy: req.userId });
       await syncRoomAdjustment(tx, tid, current.id, req.userId);
     }
     if (checkIn.getTime() !== current.checkIn.getTime()) {
@@ -897,8 +911,15 @@ const shortenStay = async (req: Request<{ id: string }>, res: Response) => {
   const actor = await resolveActor(tid, req);
   try {
     const reservation = await prisma.$transaction(async (tx) => {
-      if (toDelete.length) await tx.folioLineItem.deleteMany({ where: { id: { in: toDelete } } });
-      for (const line of toTrim) await tx.folioLineItem.update({ where: { id: line.id }, data: { quantity: line.quantity } });
+      if (toDelete.length) {
+        await dropRateBreakfast(tx, current.folio!.id, toDelete);
+        await tx.folioLineItem.deleteMany({ where: { id: { in: toDelete } } });
+      }
+      for (const line of toTrim) {
+        await tx.folioLineItem.update({ where: { id: line.id }, data: { quantity: line.quantity } });
+        // Its breakfast covers the same nights.
+        await tx.folioLineItem.updateMany({ where: { folioId: current.folio!.id, source: "BREAKFAST", sourceRefId: `${RATE_BREAKFAST}${line.id}` }, data: { quantity: line.quantity } });
+      }
       await tx.reservation.update({ where: { id: current.id }, data: { checkOut: newCheckOut, updatedBy: req.userId } });
       await syncRoomAdjustment(tx, tid, current.id, req.userId);
 
@@ -941,7 +962,7 @@ receptionRouter.patch("/reservations/:id/extend", async (req, res) => {
   const reservation = await prisma.$transaction(async (tx) => {
     await tx.reservation.update({ where: { id: current.id }, data: { checkOut: data.data.checkOut, updatedBy: req.userId } });
     if (current.folio) {
-      await tx.folioLineItem.create({ data: { tenantId: tid, folioId: current.folio.id, source: "ROOM", label: `Extended stay (${extraNights} extra ${unitWord}${extraNights === 1 ? "" : "s"}${charge.rateName ? ` · ${charge.rateName}` : ""})`, amount: charge.amount, quantity: extraNights, taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment, createdBy: req.userId } });
+      await addRoomLine(tx, charge, { tenantId: tid, folioId: current.folio.id, label: `Extended stay (${extraNights} extra ${unitWord}${extraNights === 1 ? "" : "s"}${charge.rateName ? ` · ${charge.rateName}` : ""})`, quantity: extraNights, createdBy: req.userId });
       await syncRoomAdjustment(tx, tid, current.id, req.userId);
     }
     await logActivity(tx, tid, current.id, "EXTENDED", `Extended by ${extraNights} ${unitWord}${extraNights === 1 ? "" : "s"}`, actor);
@@ -991,22 +1012,8 @@ receptionRouter.patch("/reservations/:id/room-charge", async (req, res) => {
   const reservation = await prisma.$transaction(async (tx) => {
     const firstRoomLine = await tx.folioLineItem.findFirst({ where: { folioId: current.folio!.id, source: "ROOM" }, orderBy: { createdAt: "asc" }, select: { createdAt: true } });
     await tx.folioLineItem.deleteMany({ where: { folioId: current.folio!.id, source: "ROOM" } });
-    await tx.folioLineItem.create({
-      data: {
-        tenantId: tid,
-        createdAt: firstRoomLine?.createdAt,
-        folioId: current.folio!.id,
-        source: "ROOM",
-        label: charge.label,
-        amount: charge.amount,
-        quantity: charge.quantity,
-        taxRate: charge.taxRate,
-        taxMode: charge.taxMode,
-        taxTreatment: charge.taxTreatment,
-        sourceRefId: "ROOM_INITIAL",
-        createdBy: req.userId,
-      },
-    });
+    await dropRateBreakfast(tx, current.folio!.id);
+    await addRoomLine(tx, charge, { tenantId: tid, createdAt: firstRoomLine?.createdAt, folioId: current.folio!.id, label: charge.label, quantity: charge.quantity, sourceRefId: "ROOM_INITIAL", createdBy: req.userId });
     await tx.reservation.update({ where: { id: current.id }, data: { roomId: room.id, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), updatedBy: req.userId } });
     if (room.id !== current.roomId) {
       await tx.room.update({ where: { id: current.roomId }, data: { status: "VACANT" } });
@@ -1050,53 +1057,33 @@ receptionRouter.patch("/reservations/:id/change-room", async (req, res) => {
   const actor = await resolveActor(tid, req);
   const oldRoomNumber = current.room.number;
   const newRoomNumber = newRoom.number;
-  // The moved nights keep the date they were first charged on. Only a difference
-  // in price for them posts today, as an adjustment.
+  // The moved nights keep the date they were first charged on, each part at its own room's
+  // price. (The segments already carry any difference in price, so nothing else is posted.)
   const replacedLines = openSegment ? [openSegment] : roomLines;
   const oldSegmentDate = chargeDateForNight(roomLines, current.checkIn, segmentStart);
   const newSegmentDate = chargeDateForNight(roomLines, current.checkIn, data.data.effectiveAt);
-  const replacedTotal = round2(replacedLines.reduce((sum, line) => sum + Number(line.amount) * Number(line.quantity), 0));
-  const priceDifference = round2(oldCharge.amount * oldCharge.quantity + newCharge.amount * newCharge.quantity - replacedTotal);
   const reservation = await prisma.$transaction(async (tx) => {
+    await dropRateBreakfast(tx, current.folio!.id, replacedLines.map((line) => line.id));
     if (openSegment) await tx.folioLineItem.delete({ where: { id: openSegment.id } });
     else await tx.folioLineItem.deleteMany({ where: { folioId: current.folio!.id, source: "ROOM" } });
-    await tx.folioLineItem.createMany({
-      data: [
-        {
-          tenantId: tid,
-          folioId: current.folio!.id,
-          source: "ROOM",
-          label: `${oldCharge.label} (${segmentStart.toLocaleDateString("en-KE")} - ${data.data.effectiveAt.toLocaleDateString("en-KE")})`,
-          amount: oldCharge.amount,
-          quantity: oldCharge.quantity,
-          taxRate: oldCharge.taxRate,
-          taxMode: oldCharge.taxMode,
-          taxTreatment: oldCharge.taxTreatment,
-          sourceRefId: `ROOM_SEGMENT:${current.roomId}:${segmentStart.toISOString()}:${data.data.effectiveAt.toISOString()}`,
-          createdAt: oldSegmentDate,
-          createdBy: req.userId,
-        },
-        {
-          tenantId: tid,
-          folioId: current.folio!.id,
-          source: "ROOM",
-          label: `${newCharge.label} (${data.data.effectiveAt.toLocaleDateString("en-KE")} - ${current.checkOut.toLocaleDateString("en-KE")})`,
-          amount: newCharge.amount,
-          quantity: newCharge.quantity,
-          taxRate: newCharge.taxRate,
-          taxMode: newCharge.taxMode,
-          taxTreatment: newCharge.taxTreatment,
-          sourceRefId: `ROOM_SEGMENT:${newRoom.id}:${data.data.effectiveAt.toISOString()}:${current.checkOut.toISOString()}`,
-          createdAt: newSegmentDate,
-          createdBy: req.userId,
-        },
-      ],
+    await addRoomLine(tx, oldCharge, {
+      tenantId: tid,
+      folioId: current.folio!.id,
+      label: `${oldCharge.label} (${segmentStart.toLocaleDateString("en-KE")} - ${data.data.effectiveAt.toLocaleDateString("en-KE")})`,
+      quantity: oldCharge.quantity,
+      sourceRefId: `ROOM_SEGMENT:${current.roomId}:${segmentStart.toISOString()}:${data.data.effectiveAt.toISOString()}`,
+      createdAt: oldSegmentDate,
+      createdBy: req.userId,
     });
-    if (Math.abs(priceDifference) > 0.01) {
-      await tx.folioLineItem.create({
-        data: { tenantId: tid, folioId: current.folio!.id, source: "ROOM", label: `Room change adjustment (${oldRoomNumber} to ${newRoomNumber})`, amount: priceDifference, quantity: 1, taxRate: newCharge.taxRate, taxMode: newCharge.taxMode, taxTreatment: newCharge.taxTreatment, createdBy: req.userId },
-      });
-    }
+    await addRoomLine(tx, newCharge, {
+      tenantId: tid,
+      folioId: current.folio!.id,
+      label: `${newCharge.label} (${data.data.effectiveAt.toLocaleDateString("en-KE")} - ${current.checkOut.toLocaleDateString("en-KE")})`,
+      quantity: newCharge.quantity,
+      sourceRefId: `ROOM_SEGMENT:${newRoom.id}:${data.data.effectiveAt.toISOString()}:${current.checkOut.toISOString()}`,
+      createdAt: newSegmentDate,
+      createdBy: req.userId,
+    });
     await tx.reservation.update({ where: { id: current.id }, data: { roomId: newRoom.id, rateId: newCharge.rateId, rateName: newCharge.rateName, ...rateMealPlan(newCharge), updatedBy: req.userId } });
     await freeRoom(tx, tid, current.roomId, `${current.customer.firstName} ${current.customer.lastName}`, `moved to room ${newRoomNumber}`, current.id, { id: actor.performedBy ?? "", name: actor.name });
     await tx.room.update({ where: { id: newRoom.id }, data: { status: "OCCUPIED" } });
@@ -1262,13 +1249,55 @@ receptionRouter.post("/reservations/:id/folio/charges", async (req, res) => {
   res.status(201).json({ lineItem });
 });
 
+/** Breakfast added to a stay from the desk (children, or guests on a rate without breakfast):
+ * one line per kind of guest at the property's breakfast price, credited to the breakfast location. */
+const breakfastChargeSchema = z.object({
+  adults: z.coerce.number().int().min(0).default(0),
+  children: z.coerce.number().int().min(0).default(0),
+  mornings: z.coerce.number().int().min(1).max(60).default(1),
+}).refine((v) => v.adults + v.children > 0, { message: "Add at least one adult or child", path: ["adults"] });
+
+receptionRouter.post("/reservations/:id/folio/breakfast", async (req, res) => {
+  const data = breakfastChargeSchema.safeParse(req.body);
+  if (!data.success) { invalid(res, "breakfast", data.error.flatten()); return; }
+  const tid = tenantId(req);
+  const reservation = await prisma.reservation.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { folio: true } });
+  if (!reservation || !reservation.folio) { res.status(404).json({ error: "Reservation not found" }); return; }
+  if (reservation.status !== "CHECKED_IN") { res.status(409).json({ error: "Breakfast can only be added to a checked-in stay" }); return; }
+  const profile = await prisma.businessProfile.findUnique({ where: { tenantId: tid }, select: { breakfastAdultPrice: true, breakfastChildPrice: true, breakfastLocationId: true } });
+  const adultPrice = Number(profile?.breakfastAdultPrice ?? 0);
+  const childPrice = Number(profile?.breakfastChildPrice ?? 0);
+  const { adults, children, mornings } = data.data;
+  if ((adults > 0 && !(adultPrice > 0)) || (children > 0 && !(childPrice > 0))) {
+    res.status(409).json({ error: "Set the breakfast prices first (Room Management > Breakfast)" });
+    return;
+  }
+  const tax = await taxDefaults(tid);
+  const lineTax = { taxRate: tax?.taxRate != null ? Number(tax.taxRate) : null, taxMode: tax?.taxMode ?? null, taxTreatment: tax?.taxTreatment ?? null };
+  const morningText = `${mornings} morning${mornings === 1 ? "" : "s"}`;
+  const rows = [
+    ...(adults > 0 ? [{ label: `Adult breakfast - ${adults} x ${morningText}`, amount: adultPrice, quantity: adults * mornings }] : []),
+    ...(children > 0 ? [{ label: `Kids breakfast - ${children} x ${morningText}`, amount: childPrice, quantity: children * mornings }] : []),
+  ];
+  const actor = await resolveActor(tid, req);
+  await prisma.$transaction(async (tx) => {
+    for (const row of rows) {
+      await tx.folioLineItem.create({ data: { tenantId: tid, folioId: reservation.folio!.id, source: "BREAKFAST", ...row, ...lineTax, revenueLocationId: profile?.breakfastLocationId ?? null, createdBy: req.userId } });
+    }
+    await syncStayInvoicesForFolio(tx, reservation.folio!.id);
+    await logActivity(tx, tid, reservation.id, "CHARGE_ADDED", `Breakfast added - ${rows.map((r) => r.label).join(", ")}`, actor);
+  });
+  const updated = await prisma.reservation.findUniqueOrThrow({ where: { id: reservation.id }, include: reservationInclude });
+  res.status(201).json({ reservation: updated, totals: folioTotals(updated.folio, tax) });
+});
+
 receptionRouter.delete("/reservations/:id/folio/charges/:lineItemId", async (req, res) => {
   const tid = tenantId(req);
   const reservation = await prisma.reservation.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { folio: true } });
   if (!reservation || !reservation.folio) { res.status(404).json({ error: "Reservation not found" }); return; }
   const lineItem = await prisma.folioLineItem.findFirst({ where: { id: req.params.lineItemId, folioId: reservation.folio.id } });
   if (!lineItem) { res.status(404).json({ error: "Charge not found" }); return; }
-  if (lineItem.source === "ROOM" || lineItem.source === "DISCOUNT") { res.status(409).json({ error: "Room charges and discounts are managed from the room terms, not removed as a charge" }); return; }
+  if (lineItem.source === "ROOM" || lineItem.source === "DISCOUNT" || isRateBreakfast(lineItem)) { res.status(409).json({ error: "Room charges, the breakfast in the rate and discounts are managed from the room terms, not removed as a charge" }); return; }
   const actor = await resolveActor(tid, req);
   await prisma.$transaction(async (tx) => {
     await tx.folioLineItem.delete({ where: { id: lineItem.id } });
@@ -1577,9 +1606,7 @@ async function bookGroupRooms(
     await logActivity(tx, tid, created.id, "CREATED", `Reservation created for group ${group.name}`, actor);
     if (args.status === "CHECKED_IN") {
       await tx.room.update({ where: { id: room.id }, data: { status: "OCCUPIED" } });
-      await tx.folioLineItem.create({
-        data: { tenantId: tid, folioId: folio.id, source: "ROOM", label: charge.label, amount: charge.amount, quantity: charge.quantity, taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment, createdBy: userId },
-      });
+      await addRoomLine(tx, charge, { tenantId: tid, folioId: folio.id, label: charge.label, quantity: charge.quantity, createdBy: userId });
       await syncRoomAdjustment(tx, tid, created.id, userId);
       await logActivity(tx, tid, created.id, "CHECKED_IN", "Checked in", actor);
     }
@@ -1745,9 +1772,7 @@ receptionRouter.post("/groups/:id/check-in", async (req, res, next) => {
         await tx.room.update({ where: { id: current.roomId }, data: { status: "OCCUPIED" } });
         if (current.folio) {
           const charge = await resolveRoomCharge(tx, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount: current.adults + current.children }, current.checkIn, current.checkOut, tax);
-          await tx.folioLineItem.create({
-            data: { tenantId: tid, folioId: current.folio.id, source: "ROOM", label: charge.label, amount: charge.amount, quantity: charge.quantity, taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment, createdBy: req.userId },
-          });
+          await addRoomLine(tx, charge, { tenantId: tid, folioId: current.folio.id, label: charge.label, quantity: charge.quantity, createdBy: req.userId });
           await syncRoomAdjustment(tx, tid, current.id, req.userId);
         }
         await logActivity(tx, tid, current.id, "CHECKED_IN", "Checked in with the group", actor);

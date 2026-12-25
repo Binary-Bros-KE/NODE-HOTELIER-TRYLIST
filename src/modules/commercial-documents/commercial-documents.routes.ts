@@ -346,7 +346,7 @@ async function presentStayDocuments<T extends { source: string; sourceRefId: str
   });
 }
 
-type StayLine = { id: string; source: string; label: string; amount: unknown; quantity: unknown; taxRate: unknown; taxMode: "INCLUSIVE" | "EXCLUSIVE" | null; taxTreatment: "STANDARD" | "ZERO_RATED" | "EXEMPT" | null };
+type StayLine = { id: string; source: string; sourceRefId?: string | null; label: string; amount: unknown; quantity: unknown; taxRate: unknown; taxMode: "INCLUSIVE" | "EXCLUSIVE" | null; taxTreatment: "STANDARD" | "ZERO_RATED" | "EXEMPT" | null };
 type StayReservation = { discountType: string | null; discountBasis: string; room: { number: string; roomType: { name: string } } };
 
 /** The invoice lines and totals for a stay, from its folio. Used both when an
@@ -357,7 +357,8 @@ export function stayInvoiceLines(reservation: StayReservation, folio: { lineItem
   // discount sits between subtotal and net, the way discounts always do.
   const discountLines = folio.lineItems.filter((line) => line.source === "DISCOUNT");
   const discountTotal = Math.abs(discountLines.reduce((sum, line) => sum + Number(line.amount) * Number(line.quantity), 0));
-  const roomLines = folio.lineItems.filter((line) => line.source === "ROOM");
+  // A B&B rate's breakfast line is part of the rate the terms apply to, so it shares the discount.
+  const roomLines = folio.lineItems.filter((line) => line.source === "ROOM" || (line.source === "BREAKFAST" && Boolean(line.sourceRefId?.startsWith("RATE_BREAKFAST:"))));
   const roomSubtotal = roomLines.reduce((sum, line) => sum + Number(line.amount) * Number(line.quantity), 0);
   // Shares are worked out once, in order, so the last room line absorbs any
   // rounding and the shares always add up to exactly the discount given.
@@ -377,7 +378,7 @@ export function stayInvoiceLines(reservation: StayReservation, folio: { lineItem
   // whole-stay discount, shown under the subtotal.
   const perUnitDiscount = reservation.discountType === "AMOUNT" && reservation.discountBasis === "PER_UNIT" && discountTotal > 0;
   const lines = folio.lineItems.filter((line) => line.source !== "DISCOUNT").map((line) => {
-    const roomIndex = line.source === "ROOM" ? roomLines.indexOf(line) : -1;
+    const roomIndex = roomLines.indexOf(line);
     const quantity = Number(line.quantity) || 1;
     const listPrice = Number(line.amount) || 0;
     const unitOff = perUnitDiscount && roomIndex >= 0 ? roomShares[roomIndex] / quantity : 0;

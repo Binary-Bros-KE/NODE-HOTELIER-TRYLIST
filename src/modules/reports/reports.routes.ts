@@ -760,6 +760,48 @@ reportsRouter.get("/sales", async (req, res, next) => {
       byCustomerMap.set(custKey, custBucket);
     }
 
+    // ---- Breakfast billed to a room is the breakfast location's (the restaurant's) sale, not
+    // the room's: its own lines, counted where its revenue belongs. A complimentary room's
+    // included breakfast is written off with the room, so it isn't a sale either. ----
+    const breakfastLines = (await prisma.folioLineItem.findMany({
+      where: {
+        tenantId: tid, source: "BREAKFAST", createdAt: { gte: start, lte: end },
+        folio: { reservation: { status: { notIn: ["CANCELLED", "NO_SHOW"] } } },
+        ...(locationId ? { OR: [{ revenueLocationId: locationId }, { revenueLocationId: null, folio: { reservation: { locationId } } }] } : {}),
+      },
+      select: {
+        folioId: true, amount: true, quantity: true, taxRate: true, taxMode: true, taxTreatment: true, sourceRefId: true,
+        revenueLocationId: true, revenueLocation: { select: { name: true } },
+        folio: { select: { reservation: { select: { roomSaleType: true, locationId: true, location: { select: { name: true } }, customerId: true, customer: { select: { firstName: true, lastName: true } } } } } },
+      },
+    })).filter((l) => !(l.folio.reservation.roomSaleType === "COMPLIMENTARY" && l.sourceRefId?.startsWith("RATE_BREAKFAST:")));
+    let breakfastSales = 0;
+    for (const [, lines] of linesByFolio(breakfastLines)) {
+      const fin = folioLinesFinancials(lines, tax);
+      breakfastSales += fin.total;
+      taxCollected += fin.taxAmount;
+      for (const line of fin.taxLines) {
+        const bucket = taxBuckets.get(line.key) ?? { ...line, net: 0, tax: 0, gross: 0 };
+        bucket.net += line.net; bucket.tax += line.tax; bucket.gross += line.gross;
+        taxBuckets.set(line.key, bucket);
+      }
+      const stay = lines[0].folio.reservation;
+      const locKey = lines[0].revenueLocationId ?? stay.locationId ?? "unassigned";
+      const locBucket = byLocationMap.get(locKey) ?? { name: lines[0].revenueLocation?.name ?? stay.location?.name ?? "No location", count: 0, revenue: 0, cogs: 0 };
+      locBucket.count += 1;
+      locBucket.revenue += fin.total;
+      byLocationMap.set(locKey, locBucket);
+      const custKey = stay.customerId ?? "walk-in";
+      const custBucket = byCustomerMap.get(custKey) ?? { name: stay.customer ? fullName(stay.customer) : "Walk-in", count: 0, revenue: 0 };
+      custBucket.revenue += fin.total;
+      byCustomerMap.set(custKey, custBucket);
+    }
+    breakfastSales = round2(breakfastSales);
+    if (breakfastLines.length) {
+      // One row in what was sold; its quantity is room-nights (rate) plus guest-mornings (added).
+      topItemsMap.set("OTHER:room-breakfast:", { kind: "OTHER", name: "Room breakfast", variant: null, qty: breakfastLines.reduce((sum, l) => sum + Number(l.quantity), 0), revenue: breakfastSales });
+    }
+
     for (const m of membershipPayments) {
       const locKey = m.locationId ?? "unassigned";
       const locBucket = byLocationMap.get(locKey) ?? { name: m.location?.name ?? "No location", count: 0, revenue: 0, cogs: 0 };
@@ -922,7 +964,7 @@ reportsRouter.get("/sales", async (req, res, next) => {
     // Net Profit: what was actually sold after discounts, less the cost of goods
     // sold and every expense. ----
     const grossPosSales = round2(completedSalesValue + discountsGiven);
-    const totalSoldValue = round2(grossPosSales + roomGross + serviceCenterCash + invoiceGross);
+    const totalSoldValue = round2(grossPosSales + roomGross + breakfastSales + serviceCenterCash + invoiceGross);
     const discountsAll = round2(discountsGiven + roomDiscountsGiven + invoiceDiscounts);
     const soldNetValue = round2(totalSoldValue - discountsAll);
     const netProfit = round2(soldNetValue - cogsTotal - totalExpenses);
@@ -1120,7 +1162,7 @@ reportsRouter.get("/sales", async (req, res, next) => {
         taxCollected, discountsGiven,
         complimentaryValue, complimentaryCogs,
         creditGiven, creditCount, creditRepaymentsCash,
-        roomSalesValue, roomSalesCount, roomDiscountsGiven,
+        roomSalesValue, roomSalesCount, roomDiscountsGiven, breakfastSales,
         completedSalesValue, totalSoldValue, grossPosSales, roomGross, invoiceGross, invoiceCount: invoiceSales.length, invoicePaymentsCash, discountsAll, soldNetValue, unpaidValue, cashCollected: totalRevenue, cogs: cogsTotal, unresolvedCostLines,
         expensesOnly, salariesPaid, inventoryConsumptionExpenses,
       },
@@ -1563,7 +1605,7 @@ reportsRouter.get("/tax", async (req, res, next) => {
     ]);
     const roomRevenueFolioIds = roomRevenueFolios.map((f) => f.folioId);
     const roomLines = roomRevenueFolioIds.length ? await prisma.folioLineItem.findMany({
-      where: { tenantId: tid, folioId: { in: roomRevenueFolioIds }, source: { in: ["ROOM", "DISCOUNT"] } },
+      where: { tenantId: tid, folioId: { in: roomRevenueFolioIds }, source: { in: ["ROOM", "DISCOUNT", "BREAKFAST"] } }, // breakfast is taxed with the stay it was billed to
       include: {
         folio: {
           select: {
