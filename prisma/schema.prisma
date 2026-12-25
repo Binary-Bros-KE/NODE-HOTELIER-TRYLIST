@@ -1265,6 +1265,11 @@ model Reservation {
   rateId              String?
   rateName            String?
   rate                RoomRate?             @relation(fields: [rateId], references: [id], onDelete: SetNull)
+  // The price per unit (night, hour...) the stay was sold at: the rate's price, the room's own
+  // price, or one agreed with the guest - frozen at booking, so editing the rate later never
+  // re-prices it. Re-set only when the room type or rate is deliberately changed. Null on
+  // bookings made before it existed; those are priced from the live rate.
+  agreedPrice         Decimal?              @db.Decimal(12, 2)
   status              ReservationStatus     @default(PENDING)
   cancellationReason  CancellationReason?
   cancellationNotes   String?

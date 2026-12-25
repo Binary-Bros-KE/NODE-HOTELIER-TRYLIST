@@ -93,6 +93,9 @@ const reservationCreateFields = z.object({
   // e.g. rounding a 4.3-hour stay to 4 or 5, or a headcount rate to the
   // actual number of attendees rather than just "adults".
   quantityOverride: z.coerce.number().positive().optional(),
+  // A price per unit agreed with this guest, instead of the rate's (or room's) price. Either way
+  // the price is frozen on the booking: editing the rate later never re-prices it.
+  agreedPrice: z.coerce.number().positive().optional(),
   notes: optionalText(500),
   // Walk-ins submit CHECKED_IN directly to skip the Pending→Confirmed hop.
   status: z.enum(["PENDING", "CONFIRMED", "CHECKED_IN"]).default("PENDING"),
@@ -114,6 +117,8 @@ const reservationUpdateSchema = z.object({
   mealPlan: z.enum(MEAL_PLANS).optional(),
   // The rate the stay is sold at: required when the (new) room's type is sold by rate, null for a type without rates.
   rateId: z.string().trim().min(1).nullable().optional(),
+  // A price agreed with the guest; null goes back to the rate's current price.
+  agreedPrice: z.coerce.number().positive().nullable().optional(),
   notes: optionalText(500),
 });
 
@@ -211,7 +216,7 @@ async function logActivity(
   });
 }
 
-const STAY_FIELDS = { checkIn: "Check-in", checkOut: "Check-out", roomId: "Room", customerId: "Guest", adults: "Adults", children: "Children", mealPlan: "Meal plan", source: "Source", bookingDate: "Booking date", notes: "Notes", rateName: "Rate" } as const;
+const STAY_FIELDS = { agreedPrice: "Agreed price", checkIn: "Check-in", checkOut: "Check-out", roomId: "Room", customerId: "Guest", adults: "Adults", children: "Children", mealPlan: "Meal plan", source: "Source", bookingDate: "Booking date", notes: "Notes", rateName: "Rate" } as const;
 const TERMS_FIELDS = { roomSaleType: "Room sale", complimentaryReason: "Complimentary reason", discountType: "Discount type", discountValue: "Discount", discountBasis: "Discount applies to", discountReason: "Discount reason" } as const;
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -304,11 +309,11 @@ function roomTermsOff(terms: RoomTerms, roomTotal: number, units: number) {
  * deposit taken ahead of arrival. */
 async function expectedStayBalance(
   db: Prisma.TransactionClient | typeof prisma,
-  reservation: RoomTerms & { room: Parameters<typeof resolveRoomCharge>[1]; rateId: string | null; mealPlan: string | null; adults: number; children: number; checkIn: Date; checkOut: Date },
+  reservation: RoomTerms & { room: Parameters<typeof resolveRoomCharge>[1]; rateId: string | null; agreedPrice?: Prisma.Decimal | number | null; mealPlan: string | null; adults: number; children: number; checkIn: Date; checkOut: Date },
   folio: { lineItems: FolioLineForTax[]; payments: { amount: unknown }[] },
   tax: TaxFallback | undefined,
 ) {
-  const charge = await resolveRoomCharge(db, reservation.room, { rateId: reservation.rateId, mealPlan: reservation.rateId ? undefined : reservation.mealPlan, headcount: reservation.adults + reservation.children }, reservation.checkIn, reservation.checkOut, tax);
+  const charge = await resolveRoomCharge(db, reservation.room, { rateId: reservation.rateId, mealPlan: reservation.rateId ? undefined : reservation.mealPlan, headcount: reservation.adults + reservation.children, agreedPrice: reservation.agreedPrice }, reservation.checkIn, reservation.checkOut, tax);
   const roomTax = { taxRate: charge.taxRate, taxMode: charge.taxMode, taxTreatment: charge.taxTreatment };
   const breakfast = charge.breakfast?.amount ?? 0;
   const off = roomTermsOff(reservation, round2((charge.amount + breakfast) * charge.quantity), charge.quantity);
@@ -655,7 +660,7 @@ receptionRouter.post("/reservations", async (req, res) => {
   if (deskError) { res.status(409).json({ error: deskError }); return; }
 
   const tax = await taxDefaults(tid);
-  const charge = await resolveRoomCharge(prisma, room, { rateId: fields.rateId, headcount: fields.adults + fields.children, quantityOverride }, fields.checkIn, fields.checkOut, tax);
+  const charge = await resolveRoomCharge(prisma, room, { rateId: fields.rateId, headcount: fields.adults + fields.children, quantityOverride, agreedPrice: fields.agreedPrice }, fields.checkIn, fields.checkOut, tax);
   // A deposit taken with the booking (optional): checked up front, then saved with the booking - both or neither.
   const depositParsed = req.body?.deposit == null ? null : paymentSchema.safeParse(req.body.deposit);
   if (depositParsed && !depositParsed.success) { invalid(res, "deposit", depositParsed.error.flatten()); return; }
@@ -665,7 +670,7 @@ receptionRouter.post("/reservations", async (req, res) => {
   const reservation = await prisma.$transaction(async (tx) => {
     const reservationNo = await nextReservationNo(tid);
     const created = await tx.reservation.create({
-      data: { tenantId: tid, reservationNo, status, createdBy: req.userId, locationId: actor.locationId, ...fields, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), ...terms },
+      data: { tenantId: tid, reservationNo, status, createdBy: req.userId, locationId: actor.locationId, ...fields, rateId: charge.rateId, rateName: charge.rateName, agreedPrice: charge.unitPrice, ...rateMealPlan(charge), ...terms },
     });
     const folioNo = await nextFolioNo(tid);
     const folio = await tx.folio.create({ data: { tenantId: tid, folioNo, reservationId: created.id } });
@@ -686,7 +691,7 @@ receptionRouter.patch("/reservations/:id", async (req, res) => {
   const data = reservationUpdateSchema.safeParse(req.body);
   if (!data.success) { invalid(res, "reservation", data.error.flatten()); return; }
   const tid = tenantId(req);
-  const current = await prisma.reservation.findFirst({ where: { id: req.params.id, tenantId: tid } });
+  const current = await prisma.reservation.findFirst({ where: { id: req.params.id, tenantId: tid }, include: { room: { select: { roomTypeId: true } } } });
   if (!current) { res.status(404).json({ error: "Reservation not found" }); return; }
   if (!["PENDING", "CONFIRMED"].includes(current.status)) {
     res.status(409).json({ error: "This reservation can no longer be edited — it has already checked in, checked out, or been cancelled" });
@@ -700,16 +705,19 @@ receptionRouter.patch("/reservations/:id", async (req, res) => {
   }
   // Re-price the booking as changed: a new room or rate must be one the room is sold at, and a
   // deposit already taken can never end up larger than what the changed stay costs.
-  const { rateId: rateChoice, ...fields } = data.data;
-  const pricingChanged = fields.roomId !== undefined || fields.checkIn !== undefined || fields.checkOut !== undefined || fields.adults !== undefined || fields.children !== undefined || rateChoice !== undefined;
-  let priced: { rateId: string | null; rateName: string | null; mealPlan?: (typeof MEAL_PLANS)[number] } | null = null;
+  const { rateId: rateChoice, agreedPrice: priceChoice, ...fields } = data.data;
+  const pricingChanged = fields.roomId !== undefined || fields.checkIn !== undefined || fields.checkOut !== undefined || fields.adults !== undefined || fields.children !== undefined || rateChoice !== undefined || priceChoice !== undefined;
+  let priced: { rateId: string | null; rateName: string | null; agreedPrice: number; mealPlan?: (typeof MEAL_PLANS)[number] } | null = null;
   if (pricingChanged) {
     const room = await prisma.room.findFirst({ where: { id: next.roomId, tenantId: tid } });
     if (!room) { res.status(400).json({ error: "Choose a room from this property" }); return; }
     const rateId = rateChoice !== undefined ? rateChoice : next.roomId === current.roomId ? current.rateId : null;
     const tax = await taxDefaults(tid);
-    const charge = await resolveRoomCharge(prisma, room, { rateId, mealPlan: rateId ? undefined : next.mealPlan, headcount: next.adults + next.children }, next.checkIn, next.checkOut, tax);
-    priced = { rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge) };
+    // The booked price stays unless the room type or rate changes (or a new price is agreed).
+    const keepsPrice = room.roomTypeId === current.room.roomTypeId && rateId === current.rateId;
+    const agreedPrice = priceChoice !== undefined ? priceChoice : keepsPrice ? current.agreedPrice : null;
+    const charge = await resolveRoomCharge(prisma, room, { rateId, mealPlan: rateId ? undefined : next.mealPlan, headcount: next.adults + next.children, agreedPrice }, next.checkIn, next.checkOut, tax);
+    priced = { rateId: charge.rateId, rateName: charge.rateName, agreedPrice: charge.unitPrice, ...rateMealPlan(charge) };
     const folio = await prisma.folio.findUnique({ where: { reservationId: current.id }, include: { lineItems: true, payments: true } });
     if (folio && folio.payments.length > 0) {
       const balance = await expectedStayBalance(prisma, { ...next, ...priced, room }, folio, tax);
@@ -743,7 +751,7 @@ receptionRouter.patch("/reservations/:id/guests-count", async (req, res) => {
   const roomLines = current.folio?.lineItems.filter((line) => line.source === "ROOM") ?? [];
   if (roomLines.length > 1) { res.status(409).json({ error: "This stay has more than one room charge, so the guest count can't be changed in one step. Change the room on the stay first." }); return; }
   const headcount = data.data.adults + data.data.children;
-  const charge = await resolveRoomCharge(prisma, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount }, current.checkIn, current.checkOut, await taxDefaults(tid));
+  const charge = await resolveRoomCharge(prisma, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount, agreedPrice: current.agreedPrice }, current.checkIn, current.checkOut, await taxDefaults(tid));
   const actor = await resolveActor(tid, req);
   const reservation = await prisma.$transaction(async (tx) => {
     await tx.reservation.update({ where: { id: current.id }, data: { adults: data.data.adults, children: data.data.children, updatedBy: req.userId } });
@@ -784,12 +792,14 @@ receptionRouter.patch("/reservations/:id/check-in", async (req, res) => {
   const rateId = data.data.rateId ?? current.rateId;
   const adults = data.data.adults ?? current.adults;
   const children = data.data.children ?? current.children;
-  const charge = await resolveRoomCharge(prisma, current.room, { rateId, mealPlan: rateId ? undefined : mealPlan, headcount: adults + children, quantityOverride: data.data.quantityOverride }, checkIn, current.checkOut, await taxDefaults(tid));
+  // Charged at the price it was booked at, unless a different rate is chosen at the desk.
+  const keepsPrice = !data.data.rateId || data.data.rateId === current.rateId;
+  const charge = await resolveRoomCharge(prisma, current.room, { rateId, mealPlan: rateId ? undefined : mealPlan, headcount: adults + children, quantityOverride: data.data.quantityOverride, agreedPrice: keepsPrice ? current.agreedPrice : null }, checkIn, current.checkOut, await taxDefaults(tid));
   const actor = await resolveActor(tid, req);
   const deskError = await deskSellsRoomsError(tid, actor.locationId);
   if (deskError) { res.status(409).json({ error: deskError }); return; }
   const reservation = await prisma.$transaction(async (tx) => {
-    await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", checkIn, mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), adults, children, updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", checkIn, mealPlan, rateId: charge.rateId, rateName: charge.rateName, agreedPrice: charge.unitPrice, ...rateMealPlan(charge), adults, children, updatedBy: req.userId } });
     await tx.room.update({ where: { id: current.roomId }, data: { status: "OCCUPIED" } });
     if (current.folio) {
       await addRoomLine(tx, charge, { tenantId: tid, folioId: current.folio.id, label: charge.label, quantity: charge.quantity, createdBy: req.userId });
@@ -955,7 +965,8 @@ receptionRouter.patch("/reservations/:id/extend", async (req, res) => {
     res.status(409).json({ error: "This room is already booked for those extra nights" });
     return;
   }
-  const charge = await resolveRoomCharge(prisma, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, quantityOverride: data.data.quantityOverride }, current.checkOut, data.data.checkOut, await taxDefaults(tid));
+  // Extra nights at the stay's agreed price, not whatever the rate costs today.
+  const charge = await resolveRoomCharge(prisma, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, quantityOverride: data.data.quantityOverride, agreedPrice: current.agreedPrice }, current.checkOut, data.data.checkOut, await taxDefaults(tid));
   const extraNights = charge.quantity;
   const unitWord = (charge.unitName ?? "night").toLowerCase().replace(/^per\s+/, "");
   const actor = await resolveActor(tid, req);
@@ -1006,7 +1017,7 @@ receptionRouter.patch("/reservations/:id/room-charge", async (req, res) => {
     res.status(409).json({ error: "That replacement room is already booked for this stay" });
     return;
   }
-  const charge = await resolveRoomCharge(prisma, room, { rateId: data.data.rateId ?? (targetRoomId === current.roomId ? current.rateId : undefined), mealPlan: data.data.rateId || (targetRoomId === current.roomId && current.rateId) ? undefined : current.mealPlan, headcount: current.adults + current.children, quantityOverride: data.data.quantityOverride }, current.checkIn, current.checkOut, await taxDefaults(tid));
+  const charge = await resolveRoomCharge(prisma, room, { rateId: data.data.rateId ?? (targetRoomId === current.roomId ? current.rateId : undefined), mealPlan: data.data.rateId || (targetRoomId === current.roomId && current.rateId) ? undefined : current.mealPlan, headcount: current.adults + current.children, quantityOverride: data.data.quantityOverride, agreedPrice: room.roomTypeId === current.room.roomTypeId && (!data.data.rateId || data.data.rateId === current.rateId) ? current.agreedPrice : null }, current.checkIn, current.checkOut, await taxDefaults(tid));
   const actor = await resolveActor(tid, req);
   const oldRoomNumber = current.room.number;
   const reservation = await prisma.$transaction(async (tx) => {
@@ -1014,7 +1025,7 @@ receptionRouter.patch("/reservations/:id/room-charge", async (req, res) => {
     await tx.folioLineItem.deleteMany({ where: { folioId: current.folio!.id, source: "ROOM" } });
     await dropRateBreakfast(tx, current.folio!.id);
     await addRoomLine(tx, charge, { tenantId: tid, createdAt: firstRoomLine?.createdAt, folioId: current.folio!.id, label: charge.label, quantity: charge.quantity, sourceRefId: "ROOM_INITIAL", createdBy: req.userId });
-    await tx.reservation.update({ where: { id: current.id }, data: { roomId: room.id, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { roomId: room.id, rateId: charge.rateId, rateName: charge.rateName, agreedPrice: charge.unitPrice, ...rateMealPlan(charge), updatedBy: req.userId } });
     if (room.id !== current.roomId) {
       await tx.room.update({ where: { id: current.roomId }, data: { status: "VACANT" } });
       await tx.room.update({ where: { id: room.id }, data: { status: "OCCUPIED" } });
@@ -1052,8 +1063,9 @@ receptionRouter.patch("/reservations/:id/change-room", async (req, res) => {
   ]);
   if (!newRoom) { res.status(400).json({ error: "Choose a clean, vacant room" }); return; }
   if (!available) { res.status(409).json({ error: "That room is already booked for the remaining stay" }); return; }
-  const oldCharge = await resolveRoomCharge(prisma, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount: current.adults + current.children }, segmentStart, data.data.effectiveAt, tax);
-  const newCharge = await resolveRoomCharge(prisma, newRoom, { rateId: data.data.rateId, headcount: current.adults + current.children, quantityOverride: data.data.quantityOverride }, data.data.effectiveAt, current.checkOut, tax);
+  const oldCharge = await resolveRoomCharge(prisma, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount: current.adults + current.children, agreedPrice: current.agreedPrice }, segmentStart, data.data.effectiveAt, tax);
+  const keepsPrice = newRoom.roomTypeId === current.room.roomTypeId && (data.data.rateId ?? null) === current.rateId;
+  const newCharge = await resolveRoomCharge(prisma, newRoom, { rateId: data.data.rateId, headcount: current.adults + current.children, quantityOverride: data.data.quantityOverride, agreedPrice: keepsPrice ? current.agreedPrice : null }, data.data.effectiveAt, current.checkOut, tax);
   const actor = await resolveActor(tid, req);
   const oldRoomNumber = current.room.number;
   const newRoomNumber = newRoom.number;
@@ -1084,7 +1096,7 @@ receptionRouter.patch("/reservations/:id/change-room", async (req, res) => {
       createdAt: newSegmentDate,
       createdBy: req.userId,
     });
-    await tx.reservation.update({ where: { id: current.id }, data: { roomId: newRoom.id, rateId: newCharge.rateId, rateName: newCharge.rateName, ...rateMealPlan(newCharge), updatedBy: req.userId } });
+    await tx.reservation.update({ where: { id: current.id }, data: { roomId: newRoom.id, rateId: newCharge.rateId, rateName: newCharge.rateName, agreedPrice: newCharge.unitPrice, ...rateMealPlan(newCharge), updatedBy: req.userId } });
     await freeRoom(tx, tid, current.roomId, `${current.customer.firstName} ${current.customer.lastName}`, `moved to room ${newRoomNumber}`, current.id, { id: actor.performedBy ?? "", name: actor.name });
     await tx.room.update({ where: { id: newRoom.id }, data: { status: "OCCUPIED" } });
     await syncRoomAdjustment(tx, tid, current.id, req.userId);
@@ -1514,6 +1526,7 @@ const groupRoomSchema = z.object({
   mealPlan: z.enum(MEAL_PLANS).default("ROOM_ONLY"),
   rateId: z.string().trim().min(1).optional(),
   quantityOverride: z.coerce.number().positive().optional(),
+  agreedPrice: z.coerce.number().positive().optional(),
   adults: z.coerce.number().int().min(1).default(1),
   children: z.coerce.number().int().min(0).default(0),
   // Everyone sleeping in the room, by name.
@@ -1572,7 +1585,7 @@ async function prepareGroupRooms(tid: string, defaults: { checkIn: Date; checkOu
     const customerId = row.customerId ?? billingCustomerId;
     if (!customerIds.has(customerId)) throw Object.assign(new Error(`Room ${room.number}: guest not found`), { status: 400 });
     if (!(await roomIsAvailable({ tenantId: tid, roomId: room.id, checkIn, checkOut }))) throw Object.assign(new Error(`Room ${room.number} is already booked for those dates`), { status: 409 });
-    const charge = await resolveRoomCharge(prisma, room, { rateId: row.rateId, headcount: row.adults + row.children, quantityOverride: row.quantityOverride }, checkIn, checkOut, tax);
+    const charge = await resolveRoomCharge(prisma, room, { rateId: row.rateId, headcount: row.adults + row.children, quantityOverride: row.quantityOverride, agreedPrice: row.agreedPrice }, checkIn, checkOut, tax);
     prepared.push({ row, room, checkIn, checkOut, customerId, charge });
   }
   return prepared;
@@ -1595,7 +1608,7 @@ async function bookGroupRooms(
     const created = await tx.reservation.create({
       data: {
         tenantId: tid, reservationNo: args.numbers[index].reservationNo, groupId: group.id, customerId, roomId: room.id, source: args.source,
-        checkIn, checkOut, adults: row.adults, children: row.children, mealPlan: row.mealPlan, rateId: charge.rateId, rateName: charge.rateName, ...rateMealPlan(charge), notes: row.notes,
+        checkIn, checkOut, adults: row.adults, children: row.children, mealPlan: row.mealPlan, rateId: charge.rateId, rateName: charge.rateName, agreedPrice: charge.unitPrice, ...rateMealPlan(charge), notes: row.notes,
         status: args.status, createdBy: userId, locationId: actor.locationId, ...terms,
       },
     });
@@ -1771,7 +1784,7 @@ receptionRouter.post("/groups/:id/check-in", async (req, res, next) => {
         await tx.reservation.update({ where: { id: current.id }, data: { status: "CHECKED_IN", updatedBy: req.userId } });
         await tx.room.update({ where: { id: current.roomId }, data: { status: "OCCUPIED" } });
         if (current.folio) {
-          const charge = await resolveRoomCharge(tx, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount: current.adults + current.children }, current.checkIn, current.checkOut, tax);
+          const charge = await resolveRoomCharge(tx, current.room, { rateId: current.rateId, mealPlan: current.rateId ? undefined : current.mealPlan, headcount: current.adults + current.children, agreedPrice: current.agreedPrice }, current.checkIn, current.checkOut, tax);
           await addRoomLine(tx, charge, { tenantId: tid, folioId: current.folio.id, label: charge.label, quantity: charge.quantity, createdBy: req.userId });
           await syncRoomAdjustment(tx, tid, current.id, req.userId);
         }

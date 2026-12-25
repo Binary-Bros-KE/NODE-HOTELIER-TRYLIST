@@ -168,6 +168,8 @@ export async function createRoomBooking(site: PublicSite, input: RoomBookingInpu
         mealPlan: rate?.mealPlan ?? "ROOM_ONLY",
         rateId: rate?.id ?? null,
         rateName: rate?.name ?? null,
+        // The price the guest was quoted online, frozen on the booking.
+        agreedPrice: nightly,
         notes: guestNote,
         locationId: w.bookingLocationId,
         manageToken,

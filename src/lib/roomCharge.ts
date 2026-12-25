@@ -36,6 +36,9 @@ export function unitQuantity(kind: string | null | undefined, checkIn: Date, che
 }
 
 export type RoomCharge = {
+  /** The full price per unit this charge was priced at (before breakfast is split off): what a
+   * reservation saves as its agreedPrice. */
+  unitPrice: number;
   amount: number;
   quantity: number;
   /** "Room 101 — Deluxe · Bed & Breakfast" */
@@ -69,6 +72,9 @@ export type RoomChargeSelection = {
    * instead — the "user can override the multiplier" escape hatch every
    * caller should expose once it has a quantity field to show one in. */
   quantityOverride?: number | null;
+  /** The stay's agreed price per unit (Reservation.agreedPrice): charged instead of the rate's or
+   * room's current price, so a rate edited after booking never changes what the guest pays. */
+  agreedPrice?: number | Prisma.Decimal | null;
 };
 
 /**
@@ -106,8 +112,10 @@ export async function resolveRoomCharge(
   const base = `Room ${room.number} — ${type.name}`;
   const quantityFor = (kind: string | null | undefined) =>
     selection.quantityOverride != null ? Math.max(0.01, selection.quantityOverride) : unitQuantity(kind, checkIn, checkOut, selection.headcount);
+  const agreed = selection.agreedPrice != null ? Number(selection.agreedPrice) : null;
   if (type.rates.length === 0) {
-    return { amount: Number(room.nightlyRate), quantity: quantityFor(type.priceUnit?.measurementKind), label: base, rateId: null, rateName: null, mealPlan: null, unitName: type.priceUnit?.name ?? null, ...tax, breakfast: null };
+    const price = agreed ?? Number(room.nightlyRate);
+    return { unitPrice: price, amount: price, quantity: quantityFor(type.priceUnit?.measurementKind), label: base, rateId: null, rateName: null, mealPlan: null, unitName: type.priceUnit?.name ?? null, ...tax, breakfast: null };
   }
   const rate =
     (selection.rateId ? type.rates.find((r) => r.id === selection.rateId) : undefined) ??
@@ -118,8 +126,9 @@ export async function resolveRoomCharge(
   const adultPrice = Number(profile?.breakfastAdultPrice ?? 0);
   const nightly = !rate.unit?.measurementKind || rate.unit.measurementKind === "DAYS";
   const breakfastAmount = nightly && rate.breakfastAdults > 0 && adultPrice > 0 ? Math.round(rate.breakfastAdults * adultPrice * 100) / 100 : 0;
-  const breakfast = breakfastAmount > 0 && breakfastAmount < Number(rate.price)
+  const price = agreed ?? Number(rate.price);
+  const breakfast = breakfastAmount > 0 && breakfastAmount < price
     ? { amount: breakfastAmount, adults: rate.breakfastAdults, label: `Breakfast - room ${room.number} (${rate.breakfastAdults} adult${rate.breakfastAdults === 1 ? "" : "s"})`, locationId: profile?.breakfastLocationId ?? null }
     : null;
-  return { amount: Number(rate.price) - (breakfast?.amount ?? 0), quantity: quantityFor(rate.unit?.measurementKind), label: `${base} · ${rate.name}`, rateId: rate.id, rateName: rate.name, mealPlan: rate.mealPlan, unitName: rate.unit?.name ?? null, ...tax, breakfast };
+  return { unitPrice: price, amount: price - (breakfast?.amount ?? 0), quantity: quantityFor(rate.unit?.measurementKind), label: `${base} · ${rate.name}`, rateId: rate.id, rateName: rate.name, mealPlan: rate.mealPlan, unitName: rate.unit?.name ?? null, ...tax, breakfast };
 }
