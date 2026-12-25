@@ -669,6 +669,8 @@ posRouter.get("/orders", async (req, res) => {
     limit: z.coerce.number().int().min(1).max(500).optional(),
     // Completed but not fully paid (on credit / part-paid) - every one, however old.
     owing: z.enum(["true"]).optional(),
+    // Approvals: newest cancellation request / decision first, instead of newest order.
+    sort: z.enum(["cancelRequested", "cancelDecided"]).optional(),
     // Only orders still in play (open → served). The POS and dashboards poll this every few
     // seconds - without it they pulled every order ever made just to keep the open ones.
     active: z.enum(["true"]).optional(),
@@ -688,7 +690,9 @@ posRouter.get("/orders", async (req, res) => {
       // orders (older app builds don't send active=true) - never the whole order history.
       where: { ...scope.where, ...(query.data.status ? { status: query.data.status } : query.data.active || (!query.data.owing && !query.data.limit) ? { status: { in: NON_FINAL_ORDER_STATUSES } } : {}), ...(query.data.owing ? { status: "COMPLETED" as const, paymentStatus: { not: "PAID" as const } } : {}) },
       include: orderInclude,
-      orderBy: { createdAt: "desc" },
+      orderBy: query.data.sort === "cancelRequested" ? [{ cancelRequestedAt: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }]
+        : query.data.sort === "cancelDecided" ? [{ cancelDecidedAt: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }]
+        : { createdAt: "desc" },
       ...(query.data.limit ? { take: query.data.limit } : {}),
     }),
     taxSettingsFor(tid),
@@ -2107,6 +2111,8 @@ posRouter.get("/return-requests", requirePermission("POS_APPROVE_CANCELLATION"),
   const query = z.object({
     status: z.enum(["PENDING", "APPROVED", "REJECTED"]).optional(),
     limit: z.coerce.number().int().min(1).max(500).optional(),
+    // History: newest decision first (default: newest request first).
+    sort: z.enum(["decided"]).optional(),
   }).safeParse(req.query);
   if (!query.success) { res.status(400).json({ error: "Invalid return request filters" }); return; }
   const tid = tenantIdFor(req);
@@ -2117,7 +2123,7 @@ posRouter.get("/return-requests", requirePermission("POS_APPROVE_CANCELLATION"),
         order: { include: orderInclude },
         orderItem: { include: { menuItem: { select: { name: true } }, variant: { select: { name: true } }, service: { select: { name: true } }, serviceVariant: { select: { name: true } } } },
       },
-      orderBy: { requestedAt: "desc" },
+      orderBy: query.data.sort === "decided" ? [{ decidedAt: { sort: "desc", nulls: "last" } }, { requestedAt: "desc" }] : { requestedAt: "desc" },
       ...(query.data.limit ? { take: query.data.limit } : {}),
     }),
     taxSettingsFor(tid),
