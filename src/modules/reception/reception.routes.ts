@@ -1267,7 +1267,14 @@ const breakfastChargeSchema = z.object({
   adults: z.coerce.number().int().min(0).default(0),
   children: z.coerce.number().int().min(0).default(0),
   mornings: z.coerce.number().int().min(1).max(60).default(1),
+  // The first morning eaten (YYYY-MM-DD); the morning guest report counts the guests from it.
+  firstMorning: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
 }).refine((v) => v.adults + v.children > 0, { message: "Add at least one adult or child", path: ["adults"] });
+
+/** sourceRefId of a breakfast added from the desk: ADDED_BREAKFAST:<ADULTS|KIDS>:<count>:<first morning>:<mornings>. */
+const ADDED_BREAKFAST = "ADDED_BREAKFAST:";
+// Tomorrow in Nairobi - breakfast added during a stay is usually for the next morning.
+const nextMorning = () => new Date(Date.now() + 3 * 3_600_000 + 86_400_000).toISOString().slice(0, 10);
 
 receptionRouter.post("/reservations/:id/folio/breakfast", async (req, res) => {
   const data = breakfastChargeSchema.safeParse(req.body);
@@ -1280,6 +1287,7 @@ receptionRouter.post("/reservations/:id/folio/breakfast", async (req, res) => {
   const adultPrice = Number(profile?.breakfastAdultPrice ?? 0);
   const childPrice = Number(profile?.breakfastChildPrice ?? 0);
   const { adults, children, mornings } = data.data;
+  const firstMorning = data.data.firstMorning ?? nextMorning();
   if ((adults > 0 && !(adultPrice > 0)) || (children > 0 && !(childPrice > 0))) {
     res.status(409).json({ error: "Set the breakfast prices first (Room Management > Breakfast)" });
     return;
@@ -1288,8 +1296,8 @@ receptionRouter.post("/reservations/:id/folio/breakfast", async (req, res) => {
   const lineTax = { taxRate: tax?.taxRate != null ? Number(tax.taxRate) : null, taxMode: tax?.taxMode ?? null, taxTreatment: tax?.taxTreatment ?? null };
   const morningText = `${mornings} morning${mornings === 1 ? "" : "s"}`;
   const rows = [
-    ...(adults > 0 ? [{ label: `Adult breakfast - ${adults} x ${morningText}`, amount: adultPrice, quantity: adults * mornings }] : []),
-    ...(children > 0 ? [{ label: `Kids breakfast - ${children} x ${morningText}`, amount: childPrice, quantity: children * mornings }] : []),
+    ...(adults > 0 ? [{ label: `Adult breakfast - ${adults} x ${morningText}`, amount: adultPrice, quantity: adults * mornings, sourceRefId: `${ADDED_BREAKFAST}ADULTS:${adults}:${firstMorning}:${mornings}` }] : []),
+    ...(children > 0 ? [{ label: `Kids breakfast - ${children} x ${morningText}`, amount: childPrice, quantity: children * mornings, sourceRefId: `${ADDED_BREAKFAST}KIDS:${children}:${firstMorning}:${mornings}` }] : []),
   ];
   const actor = await resolveActor(tid, req);
   await prisma.$transaction(async (tx) => {
