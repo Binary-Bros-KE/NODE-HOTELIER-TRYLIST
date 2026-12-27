@@ -1353,6 +1353,11 @@ receptionRouter.delete("/reservations/:id/folio/charges/:lineItemId", async (req
   const actor = await resolveActor(tid, req);
   await prisma.$transaction(async (tx) => {
     await tx.folioLineItem.delete({ where: { id: lineItem.id } });
+    // A POS bill taken off the room bill goes back to being paid at the POS - otherwise it stays
+    // marked "charged to a room" and neither the POS nor reception can clear it (Omega #3412).
+    if (lineItem.source === "POS_ORDER" && lineItem.sourceRefId) {
+      await tx.posOrder.updateMany({ where: { id: lineItem.sourceRefId, tenantId: tid }, data: { billedToRoomAt: null, billedToRoomBy: null } });
+    }
     await syncStayInvoicesForFolio(tx, reservation.folio!.id);
     await syncRoomBilledOrderPayments(tx, reservation.folio!.id);
     await logActivity(tx, tid, reservation.id, "CHARGE_REMOVED", `Charge removed — ${lineItem.label} (KSh ${(Number(lineItem.amount) * Number(lineItem.quantity)).toLocaleString("en-KE", { maximumFractionDigits: 2 })})`, actor);
