@@ -578,6 +578,8 @@ receptionRouter.get("/reservations", async (req, res) => {
   const query = z.object({
     status: z.enum(["PENDING", "CONFIRMED", "CHECKED_IN", "CHECKED_OUT", "CANCELLED", "NO_SHOW"]).optional(),
     search: optionalText(120),
+    // A payment code: stays with a folio payment whose reference starts with it (see the POS register).
+    code: z.preprocess((v) => (typeof v === "string" && v.trim() === "" ? undefined : v), z.string().trim().min(4).max(60).optional()),
     // Guest Stays date picker: stays whose stay starts that day (the first date of "Stay").
     // Not when the desk pressed Check In - receptionists sometimes record it after the guest left.
     // checkIn is a plain date (UTC midnight), so the day is matched exactly.
@@ -591,7 +593,7 @@ receptionRouter.get("/reservations", async (req, res) => {
     breakfastOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   }).safeParse(req.query);
   if (!query.success) { res.status(400).json({ error: "Invalid query" }); return; }
-  const { status, search, stayFrom, sort, breakfastOn } = query.data;
+  const { status, search, stayFrom, sort, breakfastOn, code } = query.data;
   const stayFromDay = stayFrom ? new Date(`${stayFrom}T00:00:00.000Z`) : null;
   const breakfastDay = breakfastOn ? new Date(`${breakfastOn}T00:00:00.000Z`) : null;
   const reservations = await prisma.reservation.findMany({
@@ -617,6 +619,7 @@ receptionRouter.get("/reservations", async (req, res) => {
             ],
           }
         : {}),
+      ...(code ? { folio: { payments: { some: { reference: { startsWith: code, mode: "insensitive" } } } } } : {}),
     },
     include: reservationInclude,
     orderBy: sort === "checkIn" ? [{ checkIn: "desc" }, { createdAt: "desc" }] : [{ updatedAt: "desc" }],

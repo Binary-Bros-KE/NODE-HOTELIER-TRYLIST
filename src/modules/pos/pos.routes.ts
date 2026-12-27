@@ -619,6 +619,9 @@ const orderListFilterSchema = z.object({
   // Searched across every order, not just one page: an order number
   // (32 or #32) matches exactly; table, customer name or phone by text.
   search: z.preprocess(blankToUndefined, z.string().trim().max(60).optional()),
+  // A payment code (M-Pesa, card...): orders with a payment whose reference starts with it,
+  // so "ULQRR7BOZX" also finds "ULQRR7BOZX-4". Kept apart from search so it never loosens it.
+  code: z.preprocess(blankToUndefined, z.string().trim().min(4).max(60).optional()),
 });
 type OrderListFilters = z.infer<typeof orderListFilterSchema>;
 
@@ -655,6 +658,7 @@ async function orderListWhere(tid: string, userId: string | undefined, f: OrderL
         { customer: { lastName: { contains: term, mode: "insensitive" as const } } },
         { customer: { phone: { contains: term } } },
       ] } : {}),
+      ...(f.code ? { payments: { some: { reference: { startsWith: f.code, mode: "insensitive" as const } } } } : {}),
     },
   };
 }
