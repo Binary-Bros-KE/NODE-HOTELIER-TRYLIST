@@ -25,6 +25,7 @@ import { checkedPaymentReference } from "../../lib/paymentReferences.js";
 import { businessDayStart, businessDayWindowForDateOnly } from "../../lib/businessDay.js";
 import { blankToUndefined, dateOnlyStamp, localStamp, parseLocalStamp } from "../../lib/dateFilters.js";
 import { logActivity } from "../../lib/activity.js";
+import { hidesSalesTotals } from "../../lib/salesTotals.js";
 
 // POS configuration, stores, and stock all remain scoped to the tenant supplied
 // by the authenticated request context (currently x-tenant-id during scaffolding).
@@ -762,7 +763,8 @@ posRouter.get("/orders/register", async (req, res) => {
     summary.collected += paid;
     summary.outstanding += Math.max(0, orderTotal - paid);
   }
-  res.status(200).json({ orders: await withBillParts(tid, pageRows.map((order) => withFinancials(order, tax)), tax), total, page, pageSize, summary });
+  // A role that hides sales totals gets the sales one by one, without what they add up to.
+  res.status(200).json({ orders: await withBillParts(tid, pageRows.map((order) => withFinancials(order, tax)), tax), total, page, pageSize, summary: (await hidesSalesTotals(tid, req.userId)) ? null : summary });
 });
 
 /** POS notification queue: Kitchen places finished orders here for serving.

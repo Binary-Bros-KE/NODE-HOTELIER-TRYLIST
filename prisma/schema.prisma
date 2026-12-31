@@ -3766,6 +3766,9 @@ model Role {
   // Empty = none — a role only sees sections via `allowedSections`, it
   // can't yet DO anything gated until explicitly given a permission here.
   permissions     Permission[]        @default([])
+  // Staff in this role see their bills one by one but never the totals: no shift summary,
+  // no sales/collected totals (e.g. Square 7 waiters). Super Admin is never hidden.
+  hideSalesTotals Boolean             @default(false)
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
   employees       Employee[]

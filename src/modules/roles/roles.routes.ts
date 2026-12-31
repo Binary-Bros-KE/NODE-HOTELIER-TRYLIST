@@ -33,6 +33,7 @@ const createSchema = z.object({
   description: z.preprocess(blankToUndefined, z.string().trim().max(200).optional()),
   allowedSections: z.array(z.enum(sections)).default([]),
   permissions: z.array(z.enum(permissions)).default([]),
+  hideSalesTotals: z.boolean().default(false),
 });
 const updateSchema = partialNoDefaults(createSchema);
 
@@ -48,6 +49,7 @@ const publicFields = {
   isSystemRole: true,
   allowedSections: true,
   permissions: true,
+  hideSalesTotals: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { employees: true } },
@@ -105,6 +107,7 @@ rolesRouter.patch("/:id", async (req, res, next) => {
       ...(data.data.name !== undefined && data.data.name !== existing.name ? [{ field: "name", label: "Name", from: existing.name, to: data.data.name }] : []),
       ...listChange("permissions", "Capabilities", existing.permissions, data.data.permissions),
       ...listChange("allowedSections", "Sections", existing.allowedSections, data.data.allowedSections),
+      ...(data.data.hideSalesTotals !== undefined && data.data.hideSalesTotals !== existing.hideSalesTotals ? [{ field: "hideSalesTotals", label: "Hide sales totals", from: existing.hideSalesTotals ? "Yes" : "No", to: data.data.hideSalesTotals ? "Yes" : "No" }] : []),
     ];
     if (changes.length) await logActivityAfter(req, { area: "PEOPLE", action: "role.edit", target: { type: "Role", id: existing.id, label: existing.name }, changes, summary: `Changed role ${existing.name} (${changes.map((c) => c.label.toLowerCase()).join(", ")})` });
     res.json({ role: serialize(role) });

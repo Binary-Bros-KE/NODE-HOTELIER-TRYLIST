@@ -15,7 +15,7 @@ const loginSchema = z.object({
   pin: z.string().trim().min(1),
 });
 
-const roleSelect = { select: { id: true, name: true, allowedSections: true, permissions: true } } as const;
+const roleSelect = { select: { id: true, name: true, allowedSections: true, permissions: true, hideSalesTotals: true } } as const;
 const locationsSelect = { select: { id: true, name: true } } as const;
 const defaultLocationSelect = { select: { id: true, name: true } } as const;
 const departmentSelect = { select: { id: true, name: true } } as const;

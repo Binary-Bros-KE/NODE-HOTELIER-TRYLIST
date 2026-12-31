@@ -8,8 +8,11 @@ import { partialNoDefaults } from "../../lib/zod.js";
 import { resolveShiftFor, isWithinShift } from "../../lib/shifts.js";
 import { businessDayWindow } from "../../lib/businessDay.js";
 import { computeOrderFinancials, type TaxSettings } from "../../lib/orderTotals.js";
+import { stripShiftSummaries } from "../../lib/salesTotals.js";
 
 export const shiftsRouter = Router();
+// A role set to hide sales totals never gets a shift summary back.
+shiftsRouter.use(stripShiftSummaries);
 shiftsRouter.use(requireModule("HR"));
 
 const tenantId = (req: { tenantId?: string }) => {
