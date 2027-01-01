@@ -1076,6 +1076,14 @@ reportsRouter.get("/sales", async (req, res, next) => {
     }
     for (const t of transactionsIn) if (t.source === "MEMBERSHIP_PAYMENT") addToEmployee(t.employeeId, Number(t.amount), 1);
     for (const s of invoiceSales) addToEmployee(s.createdBy, s.total, 1);
+    // Room discounts each person gave this period: their room revenue above is at the full
+    // price, so this is what explains it being more than they collected.
+    const discountsBy = new Map<string, number>();
+    for (const l of roomSoldLines.filter((line) => line.source === "DISCOUNT")) {
+      const key = l.createdBy ?? "unattributed";
+      discountsBy.set(key, (discountsBy.get(key) ?? 0) - Number(l.amount) * Number(l.quantity));
+      if (!byEmployeeMap.has(key)) addToEmployee(l.createdBy, 0, 0);
+    }
     // Collected: money each person actually took in this period, whatever it was for (sales,
     // invoices, room deposits) - so anyone holding money appears, waiter or not, shift or not.
     const collectedBy = new Map<string, number>();
@@ -1085,7 +1093,7 @@ reportsRouter.get("/sales", async (req, res, next) => {
       if (!byEmployeeMap.has(key)) addToEmployee(t.employeeId, 0, 0);
     }
     const byEmployee = [...byEmployeeMap.entries()]
-      .map(([key, b]) => ({ ...b, total: round2(b.total), collected: round2(collectedBy.get(key) ?? 0), percentOfTotal: soldNetValue ? round2((b.total / soldNetValue) * 100) : 0 }))
+      .map(([key, b]) => ({ ...b, total: round2(b.total), discounts: round2(discountsBy.get(key) ?? 0), collected: round2(collectedBy.get(key) ?? 0), percentOfTotal: soldNetValue ? round2((b.total / soldNetValue) * 100) : 0 }))
       .sort((a, b) => b.total - a.total || b.collected - a.collected);
 
     // ---- Sales by customer — sold-basis like Sales by Location (a credit

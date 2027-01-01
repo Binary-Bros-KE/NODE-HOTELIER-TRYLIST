@@ -87,7 +87,7 @@ async function assertCanView(tid: string, actorId: string | undefined, target: {
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
 
 async function shiftSummary(tid: string, employeeId: string, from: Date, to: Date) {
-  const [tax, transactions, orders, folioLines, folioCredits, pending, pendingTasks] = await Promise.all([
+  const [tax, transactions, orders, folioLines, folioCredits, pending, pendingTasks, discountLines] = await Promise.all([
     prisma.businessProfile.findUnique({ where: { tenantId: tid }, select: { taxRate: true, taxMode: true, taxTreatment: true } }),
     prisma.transaction.findMany({
       where: {
@@ -166,7 +166,33 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
     }),
     prisma.posOrder.count({ where: { tenantId: tid, createdBy: employeeId, status: { in: [...ACTIVE_ORDER_STATUSES] } } }),
     prisma.housekeepingTask.count({ where: { tenantId: tid, assignedToId: employeeId, status: "IN_PROGRESS" } }),
+    // Room discounts this employee gave: sales above are at the full price, so without these
+    // a discount looks like money missing. A complimentary room's write-off is not a discount.
+    prisma.folioLineItem.findMany({
+      where: { tenantId: tid, createdBy: employeeId, source: "DISCOUNT", createdAt: { gte: from, lte: to }, folio: { reservation: { status: { notIn: ["CANCELLED", "NO_SHOW"] }, roomSaleType: "PAID" } } },
+      select: {
+        id: true,
+        label: true,
+        amount: true,
+        quantity: true,
+        createdAt: true,
+        folio: { select: { reservation: { select: { reservationNo: true, discountReason: true, customer: { select: { firstName: true, lastName: true } }, room: { select: { number: true } } } } } },
+      },
+      orderBy: { createdAt: "asc" },
+    }),
   ]);
+  // Positive = money taken off; a line that undoes an earlier discount comes out negative.
+  const roomDiscounts = discountLines.map((line) => ({
+    id: line.id,
+    reservationNo: line.folio.reservation.reservationNo,
+    guestName: `${line.folio.reservation.customer.firstName} ${line.folio.reservation.customer.lastName ?? ""}`.trim(),
+    roomNumber: line.folio.reservation.room.number,
+    label: line.label,
+    reason: line.folio.reservation.discountReason,
+    createdAt: line.createdAt,
+    amount: round2(-Number(line.amount) * Number(line.quantity)),
+  }));
+  const roomDiscountTotal = round2(roomDiscounts.reduce((s, d) => s + d.amount, 0));
   const byPaymentMethod = new Map<string, { paymentMethodId: string | null; name: string; total: number; count: number }>();
   const incomingTransactions = transactions.filter((t) => t.direction === "IN" && t.status === "COMPLETE");
   for (const t of incomingTransactions) {
@@ -277,7 +303,7 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
   // discount and any ad-hoc line collapse into the stay they belong to, and
   // the stay totals (charges, paid, owing) cover the whole stay, not just
   // what this employee rang up in this shift.
-  type RoomStayRow = { id: string; reservationNo: string; guestName: string; roomNumber: string; checkIn: Date; checkOut: Date; nights: number; complimentary: boolean; soldThisShift: number; stayCharges: number; paid: number; owing: number };
+  type RoomStayRow = { id: string; reservationNo: string; guestName: string; roomNumber: string; checkIn: Date; checkOut: Date; nights: number; complimentary: boolean; soldThisShift: number; discount: number; stayCharges: number; paid: number; owing: number };
   const roomLines = folioLineSales.filter((l) => l.source !== "SERVICE");
   const soldByFolio = new Map<string, number>();
   const stayMeta = new Map<string, (typeof roomLines)[number]>();
@@ -290,7 +316,7 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
     where: { tenantId: tid, id: { in: stayFolioIds } },
     select: {
       id: true,
-      lineItems: { where: { source: { in: ["ROOM", "DISCOUNT", "AD_HOC", "BREAKFAST"] } }, select: { amount: true, quantity: true, taxRate: true, taxMode: true, taxTreatment: true } },
+      lineItems: { where: { source: { in: ["ROOM", "DISCOUNT", "AD_HOC", "BREAKFAST"] } }, select: { source: true, amount: true, quantity: true, taxRate: true, taxMode: true, taxTreatment: true } },
       payments: { select: { amount: true } },
     },
   }) : [];
@@ -313,6 +339,8 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
       nights: Math.max(0, Math.round((meta.checkOut.getTime() - meta.checkIn.getTime()) / 864e5)),
       complimentary: meta.complimentary,
       soldThisShift: round2(soldByFolio.get(folioId) ?? 0),
+      // The whole stay's discount, like its charges (a complimentary room's write-off is not one).
+      discount: meta.complimentary ? 0 : round2(-(folio?.lineItems ?? []).filter((l) => l.source === "DISCOUNT").reduce((s, l) => s + Number(l.amount) * Number(l.quantity), 0)),
       stayCharges,
       paid,
       owing: meta.complimentary ? 0 : round2(Math.max(0, stayCharges - paid)),
@@ -390,6 +418,8 @@ async function shiftSummary(tid: string, employeeId: string, from: Date, to: Dat
     totalPaid,
     complimentaryTotal,
     complimentaryCount: complimentarySales.length,
+    roomDiscountTotal,
+    roomDiscounts,
     creditSales,
     pendingOrders: pending,
     pendingHousekeepingTasks: pendingTasks,
