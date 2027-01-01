@@ -1803,6 +1803,41 @@ function summarizeStock(rows: StockRow[]) {
   };
 }
 
+/** A selling price for products that have none of their own, taken from the menu: when exactly
+ * one menu item or size sells the product on its own (a beer, a bottle of wine), its price,
+ * turned into the report's unit (per pack for pack-tracked stock). A product sold several ways,
+ * or only inside recipes (cocktails, food), gets none. Same stock rules as computeStockRequirements:
+ * a size with its own product or recipe replaces the item's product. */
+async function menuSellingPrices(tid: string, products: { id: string; packSize: Prisma.Decimal | null; unit: string }[]) {
+  const ids = products.map((p) => p.id);
+  const [items, variants] = await Promise.all([
+    prisma.menuItem.findMany({
+      where: { tenantId: tid, isActive: true, productId: { in: ids }, OR: [{ recipeId: null }, { recipe: { ingredients: { none: {} } } }] },
+      select: { productId: true, price: true, stockQtyPerUnit: true, variants: { where: { isActive: true }, select: { price: true, stockProductId: true, recipeId: true } } },
+    }),
+    prisma.menuItemVariant.findMany({
+      where: { tenantId: tid, isActive: true, stockProductId: { in: ids }, menuItem: { isActive: true } },
+      select: { stockProductId: true, price: true, stockQtyPerUnit: true },
+    }),
+  ]);
+  const sellers = new Map<string, { price: number; qty: number }[]>();
+  const add = (productId: string, price: Prisma.Decimal, qty: Prisma.Decimal | null) => sellers.set(productId, [...(sellers.get(productId) ?? []), { price: Number(price), qty: Number(qty ?? 1) }]);
+  for (const item of items) {
+    if (!item.productId) continue;
+    if (!item.variants.length) add(item.productId, item.price, item.stockQtyPerUnit);
+    for (const v of item.variants) if (!v.stockProductId && !v.recipeId) add(item.productId, v.price, item.stockQtyPerUnit);
+  }
+  for (const v of variants) if (v.stockProductId) add(v.stockProductId, v.price, v.stockQtyPerUnit);
+  const prices = new Map<string, number>();
+  for (const p of products) {
+    const only = sellers.get(p.id);
+    if (only?.length !== 1 || !(only[0].qty > 0)) continue;
+    const packSize = Number(p.packSize) || 0;
+    prices.set(p.id, round2(only[0].price * (packSize > 0 ? packSize : 1) / only[0].qty));
+  }
+  return prices;
+}
+
 reportsRouter.get("/inventory-overview", async (req, res, next) => {
   try {
     // from: start of the printed period (opening stock); the period ends at asOfDate (or now).
@@ -1870,6 +1905,7 @@ reportsRouter.get("/inventory-overview", async (req, res, next) => {
       select: { id: true, name: true, sku: true, unit: true, unitCost: true, sellingPrice: true, packSize: true, packLabel: true, packUnit: { select: { id: true, name: true } }, reorderLevel: true, isActive: true, tags: true, category: { select: { name: true } } },
     });
     const productById = new Map(allProducts.map((p) => [p.id, p]));
+    const menuPrices = await menuSellingPrices(tid, allProducts);
 
     // Each location section lists the products tagged for its operation (Main Bar ->
     // BAR, Restaurant -> RESTAURANT, ...) and every product actually held there,
@@ -1897,7 +1933,7 @@ reportsRouter.get("/inventory-overview", async (req, res, next) => {
         locationId: loc.id, name: loc.name, type: loc.type, ...summary,
         products: rows.map(({ reorderLevel, ...r }) => {
           const moved = period.get(`${r.productId}::${loc.id}`) ?? { net: 0, added: 0, sold: 0 };
-          const sellingPrice = productById.get(r.productId)?.sellingPrice;
+          const sellingPrice = productById.get(r.productId)?.sellingPrice ?? menuPrices.get(r.productId) ?? null;
           return {
             ...r,
             value: round2(stockValue(r.quantity, r.unitCost, r.packSize) ?? 0),

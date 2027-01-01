@@ -5,7 +5,7 @@ import { prisma } from "../../lib/prisma.js";
 import { requirePermission } from "../../middleware/tenantContext.js";
 import { blankToUndefined, dateOnlyStamp, localStamp, parseLocalStamp } from "../../lib/dateFilters.js";
 import { businessDayWindowForDateOnly } from "../../lib/businessDay.js";
-import type { ActivityArea } from "../../lib/activity.js";
+import { logActivityAfter, type ActivityArea } from "../../lib/activity.js";
 
 /**
  * The Activity Log: who did what. Two kinds of rows are merged, newest first:
@@ -17,6 +17,20 @@ import type { ActivityArea } from "../../lib/activity.js";
  * nothing shows twice.
  */
 export const activityRouter = Router();
+
+// Anyone who prints or downloads a report leaves a line for the log (who printed what, when).
+// Registered before the permission check below: printing needs no right to view the log.
+// Opening counts too: the PDF's own toolbar can print without going through our Print button.
+const printSchema = z.object({ title: z.string().trim().min(1).max(200), range: z.string().trim().max(200).optional(), action: z.enum(["open", "print", "download"]) });
+const printVerb = { open: "Opened", print: "Printed", download: "Downloaded" } as const;
+activityRouter.post("/print", async (req, res) => {
+  const data = printSchema.safeParse(req.body);
+  if (!data.success) { res.status(400).json({ error: "Invalid print record" }); return; }
+  const { title, range, action } = data.data;
+  await logActivityAfter(req, { area: "DOCUMENTS", action: `report.${action}`, target: { type: "Report", id: title, label: title }, summary: `${printVerb[action]} ${title}${range ? ` (${range})` : ""}` });
+  res.status(204).send();
+});
+
 activityRouter.use(requirePermission("ACTIVITY_VIEW"));
 
 type Row = {
